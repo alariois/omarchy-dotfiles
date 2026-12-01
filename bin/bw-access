@@ -157,6 +157,25 @@ source "$DOTFILES/lib/bw.sh"
 die() { echo "bwu access: $*" >&2; exit 1; }
 say() { echo "bwu access: $*" >&2; }
 
+# For bwu's tab completion: names from the cache alone -- the members'
+# emails, the organisations', the collections' or the items' -- one a line,
+# and nothing when there is no cache this terminal can read. It never runs
+# bw, so Tab never waits on the server.
+if [[ ${1-} == --complete ]]; then
+  bw_read_keys
+  [[ -n $BW_CACHE_KEY && -f $BW_ACCESS_CACHE ]] || exit 0
+  age --decrypt -i <(printf '%s\n' "$BW_CACHE_KEY") "$BW_ACCESS_CACHE" 2>/dev/null |
+    jq -r --arg what "${2-}" '
+      [.report[] | select(.note | not)
+       | if $what == "members" then .members[] | (.email // .name)
+         elif $what == "orgs" then .name
+         elif $what == "collections" then .collections[].name
+         elif $what == "items" then .items[].name
+         else empty end
+       | strings | gsub("[[:cntrl:]]"; " ")] | unique[]' 2>/dev/null || true
+  exit 0
+fi
+
 view="" account="" org="" item="" collection="" format="" output="" force=false update=false jobs=8
 no_owners=false
 members=()

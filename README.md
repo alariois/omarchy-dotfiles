@@ -424,11 +424,18 @@ through the Admin Console is a setting of the organisation's that bw does not
 show either; they are listed with what they are given, like anyone, their
 role beside them.
 
-Tab completes the commands and their options, the accounts' names after
-`-a`, `--from` and `--to`, and after `-f` what goes there: the names of the
-vaults' files -- for `get -f` and the name after `put -f`'s
-file -- from the cache, once `bwu` has unlocked the terminal, and files here
-for what `put` and `add` upload and where `get` saves.
+Tab completes the commands and their options -- for a word that starts with
+`-`, or none yet -- and the values that go where the cursor is: the accounts'
+names after `-a`, `--from` and `--to`; item names for the search text of
+`get`, `put`, `add` and `move` (`bwu get git<Tab>`); for `access`, members'
+emails (`bwu access mih<Tab>`) and the names of organisations, collections and
+items after `--org`, `--collection` and `--item`; and after `-f` what goes
+there: the vaults' file names for `get -f` and the name after `put -f`'s file,
+and files here for what `put` and `add` upload and where `get` saves. Names
+are matched from their start, case aside, and quoted for the line. They come
+from bwu's caches alone, so Tab never runs bw or waits on the server: none
+until `bwu` has unlocked the terminal, and for `access` none until it has run
+once since.
 
 Two things it deliberately does not do, because it cannot:
 

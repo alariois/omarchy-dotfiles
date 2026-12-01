@@ -240,11 +240,39 @@ __bwu_run() {
   fi
   return "$rc"
 }
-# Tab for bwu: the commands, then each one's options, the accounts' names
-# after -a, --from and --to, and after -f what goes there -- the vaults' file
-# names for get -f's first name and put -f's second, from the cache (bw-vault
-# files; nothing until bwu has unlocked this terminal), and files here for the
-# rest: what put and add upload, and where get saves.
+# Tab for bwu: the commands, then each one's options -- for a word starting
+# with -, or none yet -- and the values that go where the cursor is:
+#   - the accounts' names after -a, --from and --to;
+#   - item names for the search text of get, put, add and move (bw-vault
+#     names);
+#   - for access, members' emails for its members, and the organisations',
+#     collections' and items' names after --org, --collection and --item
+#     (bw-access --complete); files after -o;
+#   - after -f what goes there: the vaults' file names for get -f's first
+#     name and put -f's second (bw-vault files), and files here for the rest
+#     -- what put and add upload, and where get saves.
+# Names come from bwu's caches alone, so Tab never runs bw or waits on the
+# server: nothing until bwu has unlocked this terminal, and for access,
+# nothing until it has run once since the unlock.
+# Names into COMPREPLY, from stdin: those starting with the word under the
+# cursor, case aside, quoted for the line. The word is taken whole from the
+# line: readline may split words at @, : and = too -- whichever of them
+# COMP_WORDBREAKS holds; bash-completion takes @ out of it, plain bash keeps
+# it -- so COMP_WORDS may hold only the end of an email, and readline replaces
+# only what follows the last of them, which is all each reply then holds.
+__bwu_names() {
+  local name reply word lead="" want line=${COMP_LINE:0:COMP_POINT} breaks=${COMP_WORDBREAKS//[^@:=]/}
+  [[ $line =~ (\\.|[^[:space:]\\])*$ ]]
+  word=${BASH_REMATCH[0]}
+  word=${word#[\"\']}
+  [[ -z $breaks ]] || lead=${word%"${word##*[$breaks]}"}
+  want=${word//\\/}
+  while IFS= read -r name; do
+    [[ ${name,,} == "${want,,}"* ]] || continue
+    printf -v reply '%q' "$name"
+    COMPREPLY+=("${reply#"$lead"}")
+  done
+}
 __bwu_complete() {
   local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} sub="" word name i after=-1 ended=false
   COMPREPLY=()
@@ -273,7 +301,29 @@ __bwu_complete() {
         [[ $sub == access ]] || return
         compopt -o default
         return ;;
+      --org|--collection|--item|--jobs)
+        # Values for access; move's --collection takes none.
+        if [[ $sub == access ]]; then
+          case $prev in
+            --org)        __bwu_names < <(BW_KEYS=${__bw_keys-} command bw-access --complete orgs 2>/dev/null) ;;
+            --collection) __bwu_names < <(BW_KEYS=${__bw_keys-} command bw-access --complete collections 2>/dev/null) ;;
+            --item)       __bwu_names < <(BW_KEYS=${__bw_keys-} command bw-access --complete items 2>/dev/null) ;;
+          esac
+          return
+        fi ;;
     esac
+    # The search text, or access's members: once a letter is typed that is
+    # not -. Before that, and for -, the options.
+    if [[ -n $cur && $cur != -* ]]; then
+      case $sub in
+        get|put|add|move)
+          __bwu_names < <(BW_KEYS=${__bw_keys-} command bw-vault names 2>/dev/null)
+          return ;;
+        access)
+          __bwu_names < <(BW_KEYS=${__bw_keys-} command bw-access --complete members 2>/dev/null)
+          return ;;
+      esac
+    fi
     case $sub in
       get)  word='-a --account -f --file -u --username -p --password -c --copy --force --update --help' ;;
       put)  word='-a --account -f --file --update --help' ;;

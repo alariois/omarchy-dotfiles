@@ -181,7 +181,7 @@ CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-dotfiles/bw-vault.age
 sub=${1-}
 (( $# )) && shift
 case $sub in
-  get|put|add|update|pick|forget|files|accounts|check|login|lock) ;;
+  get|put|add|update|pick|forget|files|names|accounts|check|login|lock) ;;
   -h|--help|"") usage 0 ;;
   *)            die "unknown command: $sub  (try --help)" ;;
 esac
@@ -206,6 +206,15 @@ if [[ $sub == files ]]; then
   [[ -n $BW_CACHE_KEY && -f $CACHE ]] || exit 0
   age --decrypt -i <(printf '%s\n' "$BW_CACHE_KEY") "$CACHE" 2>/dev/null |
     jq -r '[.items[] | (.attachments // [])[] | .fileName // empty] | unique[]' 2>/dev/null || true
+  exit 0
+fi
+
+# For bwu's tab completion: the names of the items in the vaults, one per
+# line, from the cache alone, as for files.
+if [[ $sub == names ]]; then
+  [[ -n $BW_CACHE_KEY && -f $CACHE ]] || exit 0
+  age --decrypt -i <(printf '%s\n' "$BW_CACHE_KEY") "$CACHE" 2>/dev/null |
+    jq -r '[.items[] | .name // empty | gsub("[[:cntrl:]]"; " ")] | unique[]' 2>/dev/null || true
   exit 0
 fi
 
