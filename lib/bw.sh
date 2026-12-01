@@ -1,6 +1,7 @@
-# Bitwarden accounts: what bin/bw-session, bin/bw-vault and bin/bw-move share.
+# Bitwarden accounts: what bin/bw-session, bin/bw-vault, bin/bw-move and
+# bin/bw-access share.
 #
-# Sourced by those three. The caller sets DOTFILES.
+# Sourced by those four. The caller sets DOTFILES.
 #
 # bw holds one login per data directory (BITWARDENCLI_APPDATA_DIR), so every
 # account bwu knows is a directory of its own in BW_ACCOUNTS, named after the
@@ -16,6 +17,10 @@
 BW_ACCOUNTS=${BW_ACCOUNTS:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-dotfiles/bw-accounts}
 # bw's own data directory: where a plain `bw` keeps its login.
 BW_OWN_DIR=${BW_OWN_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/Bitwarden CLI}
+
+# What `bwu access` read from the server, kept for the runs after: encrypted
+# with the cache key, as bw-vault's cache of the vaults is, and deleted with it.
+BW_ACCESS_CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-dotfiles/bw-access.age
 
 BW_CACHE_KEY=""
 declare -A BW_KEY=()

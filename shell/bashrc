@@ -160,12 +160,14 @@ complete -F __cloud_complete_az az-select
 # every account's vault and prints or copies its secret; `bwu put -f` replaces
 # an item's attached file and `bwu add -f` attaches new ones; `bwu move` moves
 # an item, or a whole collection, to another account (bin/bw-move); `bwu
+# access` shows who in an organisation can reach what (bin/bw-access); `bwu
 # update` syncs and caches the vaults anew (bin/bw-vault; bwu --help); `bwu
 # login` adds an account. The session keys and the cache's key are a plain
-# shell variable, never exported: these functions hand it to bw-vault and
-# bw-move, and the one key to bw, for their run alone, so no other program run
-# here inherits them. `bwu lock` locks every account for every terminal, `bw
-# lock` the one in bw's own directory, and either deletes the cache.
+# shell variable, never exported: these functions hand it to bw-vault,
+# bw-move and bw-access, and the one key to bw, for their run alone, so no
+# other program run here inherits them. `bwu lock` locks every account for
+# every terminal, `bw lock` the one in bw's own directory, and either deletes
+# the cache.
 bwu() {
   local update=false sub
   if [[ ${1-} == --update ]]; then
@@ -176,17 +178,25 @@ bwu() {
   case $sub in
     "")
       if $update; then __bwu_run bw-vault update; else __bwu_unlock; fi ;;
-    get|put|add|update|move)
+    get|put|add|update|move|access)
       shift
       # Help needs no vault.
       if [[ " $* " == *" -h "* || " $* " == *" --help "* ]]; then
-        if [[ $sub == move ]]; then command bw-move --help; else command bw-vault "$sub" --help; fi
+        case $sub in
+          move)   command bw-move --help ;;
+          access) command bw-access --help ;;
+          *)      command bw-vault "$sub" --help ;;
+        esac
         return
       fi
       if $update && [[ $sub != update ]]; then
         set -- --update "$@"
       fi
-      if [[ $sub == move ]]; then __bwu_run bw-move "$@"; else __bwu_run bw-vault "$sub" "$@"; fi ;;
+      case $sub in
+        move)   __bwu_run bw-move "$@" ;;
+        access) __bwu_run bw-access "$@" ;;
+        *)      __bwu_run bw-vault "$sub" "$@" ;;
+      esac ;;
     login)
       shift
       command bw-vault login "$@" || return
@@ -198,7 +208,7 @@ bwu() {
     -h|--help)
       command bw-vault --help ;;
     *)
-      echo "bwu: unknown command '$sub' -- bwu, bwu get, put, add, move, update, login or lock (bwu --help)" >&2
+      echo "bwu: unknown command '$sub' -- bwu, bwu get, put, add, move, access, update, login or lock (bwu --help)" >&2
       return 2 ;;
   esac
 }
@@ -251,7 +261,7 @@ __bwu_complete() {
     fi
   done
   if [[ -z $sub ]]; then
-    mapfile -t COMPREPLY < <(compgen -W 'get put add move update login lock --update --help' -- "$cur")
+    mapfile -t COMPREPLY < <(compgen -W 'get put add move access update login lock --update --help' -- "$cur")
     return
   fi
   if (( after < 0 )); then
@@ -259,12 +269,17 @@ __bwu_complete() {
       -a|--account|--from|--to)
         mapfile -t COMPREPLY < <(compgen -W "$(command bw-vault accounts 2>/dev/null)" -- "$cur")
         return ;;
+      -o|--output)
+        [[ $sub == access ]] || return
+        compopt -o default
+        return ;;
     esac
     case $sub in
       get)  word='-a --account -f --file -u --username -p --password -c --copy --force --update --help' ;;
       put)  word='-a --account -f --file --update --help' ;;
       add)  word='-a --account -f --file --force --update --help' ;;
       move) word='--to --from --collection -y --yes --update --help' ;;
+      access) word='-a --account --org --collection --item --members --matrix --items --collections --csv --tsv --md --json -o --output --force --update --jobs --help' ;;
       *)    return ;;
     esac
     mapfile -t COMPREPLY < <(compgen -W "$word" -- "$cur")

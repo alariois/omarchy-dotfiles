@@ -10,7 +10,7 @@
 #
 # Not for running by hand. bwu, the shell function in shell/bashrc, runs it and
 # keeps what it prints in that one shell, unexported; the functions there pass
-# it to bw-vault and bw-move alone.
+# it to bw-vault, bw-move and bw-access alone.
 #
 # The accounts are the ones lib/bw.sh knows, each in a bw data directory of
 # its own. For each, first the stored key: sudo reads it, and bw checks it

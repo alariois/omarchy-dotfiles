@@ -86,6 +86,9 @@ ${b}Usage${r}
   bwu move --to NAME [options] [text]
                             move an item, or a whole collection, to another
                             account -- bwu move --help
+  bwu access [options] [member...]
+                            who in an organisation can reach what, with which
+                            rights, as a table or CSV -- bwu access --help
   bwu update                sync with the server, cache the vaults anew
   bwu --update get ...      the same, then pick
   bwu login NAME EMAIL      add an account by that name, and log in to it
@@ -184,7 +187,7 @@ case $sub in
 esac
 
 if [[ $sub == forget ]]; then
-  rm -f -- "$CACHE"
+  rm -f -- "$CACHE" "$BW_ACCESS_CACHE"
   exit 0
 fi
 
@@ -224,7 +227,7 @@ if [[ $sub == lock ]]; then
     BITWARDENCLI_APPDATA_DIR=$BW_ACCOUNTS/$name bw lock >/dev/null 2>&1 &&
       locked+=("$name")
   done < <(bw_accounts)
-  rm -f -- "$CACHE"
+  rm -f -- "$CACHE" "$BW_ACCESS_CACHE"
   if (( ${#locked[@]} )); then
     echo "Bitwarden: ${locked[*]} locked"
   else

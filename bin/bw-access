@@ -1,0 +1,613 @@
+#!/usr/bin/env bash
+#
+# bw-access -- `bwu access`: who in a Bitwarden organisation can reach what,
+# and with which rights, as a table -- on the terminal, or written out as CSV,
+# TSV, Markdown or JSON.
+#
+#   bwu access                 # each collection: its members and their rights
+#   bwu access bob             # each item bob can reach, and his rights on it
+#   bwu access @contractor.io  # the same for everyone it matches
+#   bwu access --item "aws root"   # who can reach the items of that name
+#   bwu access --members       # each member, A to Z: their collections, rights
+#   bwu access --matrix        # collections down, members across
+#   bwu access -o access.csv   # any of these, written to a file
+#
+# Run through bwu, the shell function in shell/bashrc, which unlocks the
+# accounts first and hands this their keys, in BW_KEYS, for its run alone; not
+# by hand.
+#
+# Where it comes from. In an organisation, an item is reached through the
+# collections it is in, and a collection is given to members -- each with a
+# right of its own -- or to groups. bw tells the organisation's owners and
+# admins all of it: `bw list org-members` the members and their roles, and
+# `bw get org-collection` each collection's members and groups, with the three
+# flags Bitwarden's rights are made of (readOnly, hidePasswords, manage). The
+# items, and which collections they are in, come from the vault -- only
+# yours, so a collection you are not in shows who can reach it, but not what
+# is in it.
+#
+# That is one bw run per collection, each a second or so, so they run side by
+# side -- eight at a time, or --jobs. bw locks its data file around every read
+# and write, so that is safe, and the sync before them has just refreshed the
+# login, so none of them needs to. One that fails side by side -- a lock
+# waited on too long, the server asking to slow down -- is run again alone,
+# after; only one that fails then too is left out, and said so.
+#
+# Even so it takes a while, for an organisation of many collections. So what
+# it reads is kept, as bwu get's vaults are: in
+# a cache encrypted with age to the key made new with every unlock, which a
+# lock deletes. The first run after an unlock reads the server, and every one
+# after that the cache, until --update reads the server again. The report
+# says when the server was read. (bw serve would answer far quicker, but for
+# as long as it runs, any program of yours could read the whole vault through
+# it -- the very thing bwu keeps the session keys from.)
+#
+# An item in several collections is reached through each of them that the
+# member has, and the rights add up the way Bitwarden adds them: editing in
+# any of them is editing, passwords seen in any of them are seen, and manage
+# in any is manage.
+#
+# What bw cannot say, and this then cannot either:
+#   - who is in a group. A group given a collection is shown as a group, by the
+#     start of its id; what members reach through it is missing from the
+#     per-member view, which says so.
+#   - an organisation's collection management setting, which decides whether
+#     owners and admins can reach collections they are not in through the
+#     Admin Console. They are shown with what they are given, like anyone,
+#     and their role beside it.
+#   - anything at all, for a member who is not an owner or admin: Bitwarden
+#     shows the members to those alone. Such an organisation is left out, and
+#     said so.
+#
+# Only an organisation's items are in it: a personal vault's are its owner's
+# alone. The report holds no secret -- no password, note or file, only names
+# -- but it does say who can reach what, so a file it writes is readable by
+# you alone.
+
+set -euo pipefail
+
+usage() {
+  local b="" r=""
+  [[ -t 1 ]] && b=$'\e[1m' r=$'\e[0m'
+  cat <<EOF
+${b}bwu access${r} -- who in an organisation can reach what, and with which rights.
+
+${b}Usage${r}
+  bwu access [options] [member...]
+
+  With no member: each collection, the members and groups given it, and their
+  rights. With members: each item they can reach, their rights on it, and the
+  collections it comes through. A member is matched by any part of the email
+  or name, so @contractor.io matches everyone there.
+
+${b}Views${r}
+      --members       each member, A to Z, and the collections they are given,
+                      with their right in each -- members with none too
+      --matrix        collections down, members across, a right in each cell:
+                      manage, edit, view; * for "except passwords"
+      --items         each member, A to Z, and every item they can reach --
+                      the view members given on their own get
+      --collections   the per-collection view, for the members given
+
+${b}Filters${r}
+      --item TEXT     only items whose name has TEXT -- the per-member view
+      --collection TEXT
+                      only collections whose name has TEXT
+      --org TEXT      only organisations whose name has TEXT
+  -a, --account NAME  only that account's organisations
+
+${b}Output${r}
+      --csv, --tsv, --md, --json
+                      that format instead of the table
+  -o, --output FILE   write it to FILE, readable by you alone; the format from
+                      its ending (.csv .tsv .md .json, anything else a table)
+      --force         let -o replace a file that is there
+      --update        read the server anew, not what the last run kept
+      --jobs N        collections read side by side when it does (8)
+
+${b}Rights${r}, as the Admin Console names them
+  Can manage, Can edit, Can edit except passwords, Can view, Can view except
+  passwords. Roles: Owner, Admin, User, Custom -- and (invited), (accepted) or
+  (revoked) beside a member who cannot use them yet, or any more.
+
+${b}Examples${r}
+  bwu access                          the overview
+  bwu access bob                      what Bob can reach
+  bwu access --members                everyone, A to Z, and their collections
+  bwu access @superhands.ee --csv     everyone there's, as CSV on stdout
+  bwu access --item "aws root"        who can reach AWS root
+  bwu access --matrix -o access.md    the grid, for a wiki page
+  bwu access -o ~/access.csv          the overview, for a spreadsheet
+
+${b}How fresh it is${r}
+  The first run after an unlock reads the server, eight collections at a time
+  (--jobs), and keeps what it read, encrypted, for the next ones, until bwu
+  lock. The report says when the server was read; --update reads it
+  again.
+
+${b}What it cannot see${r}
+  Who is in a group: access through a group shows on the collection, not on
+  the member. Collections you are not in: who can reach them shows, but not
+  what is in them. Organisations you are not an owner or admin of: Bitwarden
+  shows their members to owners and admins alone.
+EOF
+  exit "${1:-0}"
+}
+
+DOTFILES=$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/.." && pwd)
+# shellcheck source=../lib/bw.sh
+source "$DOTFILES/lib/bw.sh"
+
+die() { echo "bwu access: $*" >&2; exit 1; }
+say() { echo "bwu access: $*" >&2; }
+
+view="" account="" org="" item="" collection="" format="" output="" force=false update=false jobs=8
+members=()
+# An option's value: the next word, which must be there.
+value() { (( $2 >= 2 )) || die "$1 takes a value"; }
+while (( $# )); do
+  case $1 in
+    -a|--account)  value "$1" $#; account=$2; shift 2 ;;
+    --account=*)   account=${1#*=}; shift ;;
+    --org)         value "$1" $#; org=$2; shift 2 ;;
+    --org=*)       org=${1#*=}; shift ;;
+    --item)        value "$1" $#; item=$2; shift 2 ;;
+    --item=*)      item=${1#*=}; shift ;;
+    --collection)  value "$1" $#; collection=$2; shift 2 ;;
+    --collection=*) collection=${1#*=}; shift ;;
+    --matrix)      view=matrix; shift ;;
+    --members)     view=members; shift ;;
+    --items)       view=items; shift ;;
+    --collections) view=collections; shift ;;
+    --csv|--tsv|--md|--json) format=${1#--}; shift ;;
+    -o|--output)   value "$1" $#; output=$2; shift 2 ;;
+    --output=*)    output=${1#*=}; shift ;;
+    --force)       force=true; shift ;;
+    --update)      update=true; shift ;;
+    --jobs)        value "$1" $#; jobs=$2; shift 2 ;;
+    --jobs=*)      jobs=${1#*=}; shift ;;
+    -h|--help)     usage 0 ;;
+    --)            shift; members+=("$@"); break ;;
+    -*)            die "unknown option: $1  (try --help)" ;;
+    *)             members+=("$1"); shift ;;
+  esac
+done
+for word in ${members[@]+"${members[@]}"} "$item" "$collection" "$org"; do
+  [[ $word != *[[:cntrl:]]* ]] || die "a filter cannot hold a control character"
+done
+if [[ -z $view ]]; then
+  if (( ${#members[@]} )) || [[ -n $item ]]; then view=items; else view=collections; fi
+fi
+[[ -z $item || $view == items ]] || die "--item is for the per-member view -- leave out --$view"
+
+if [[ -n $output ]]; then
+  if [[ -z $format ]]; then
+    case ${output,,} in
+      *.csv)  format=csv ;;
+      *.tsv)  format=tsv ;;
+      *.md)   format=md ;;
+      *.json) format=json ;;
+      *)      format=table ;;
+    esac
+  fi
+  [[ ! -d $output ]] || die "$output is a directory -- -o takes a file's name"
+  [[ ! -e $output ]] || $force || die "$output is there already -- --force replaces it"
+  [[ -d $(dirname -- "$output") ]] || die "there is no directory $(dirname -- "$output")"
+fi
+! $force || [[ -n $output ]] || die "--force goes with -o: it lets the report replace a file that is there"
+format=${format:-table}
+[[ $jobs =~ ^[1-9][0-9]?$ ]] || die "--jobs takes a number from 1 to 99"
+
+for tool in bw jq age age-keygen; do
+  command -v "$tool" >/dev/null || die "$tool is not installed"
+done
+
+bw_read_keys
+[[ -n $BW_CACHE_KEY ]] && (( ${#BW_KEY[@]} )) ||
+  die "no account is unlocked -- run this as 'bwu access', which unlocks them first"
+if [[ -n $account ]]; then
+  bw_accounts | grep -qxF -- "$account" || die "there is no account $account -- $(bw_accounts | paste -sd' ')"
+  [[ -n ${BW_KEY[$account]-} ]] || die "$account is locked -- bwu unlocks it"
+fi
+# Every account unlocked is read, -a or not, so that the cache serves any
+# run after; -a and --org narrow what is shown.
+mapfile -t names < <(bw_unlocked)
+unlocked=$(bw_unlocked | jq -R . | jq -sc .)
+
+# What bw says when it fails -- its last line, which is the reason; the lines
+# before it are node's warnings. Kept in a file, since a command substitution
+# takes stdout alone: one only you can read, in memory, holding no secret.
+run=${XDG_RUNTIME_DIR:-/tmp}
+err=$(mktemp -p "$run" bw-access.XXXXXX) || die "cannot make a file in $run"
+tmp="" work=""
+# The bw runs side by side, by pid: stopped, should this end before they do.
+declare -A running=()
+cleanup() {
+  (( ${#running[@]} == 0 )) || kill -- "${!running[@]}" 2>/dev/null || true
+  [[ -z $err || ! -f $err ]] || rm -f -- "$err"
+  [[ -z $tmp || ! -f $tmp ]] || rm -f -- "$tmp"
+  # Only the directory made below, by mktemp, under $run.
+  [[ -z $work || $work != "$run"/bw-access.* || ! -d $work || -L $work ]] || rm -rf -- "${work:?}"
+}
+trap cleanup EXIT
+why() { grep -v '^(node:' "$err" | tail -n 1 || true; }
+
+# Progress, on a line it overwrites -- on a terminal only.
+progress() { [[ ! -t 2 ]] || printf '\r\e[K%s' "$*" >&2; }
+progress_done() { [[ ! -t 2 ]] || printf '\r\e[K' >&2; }
+
+# bw as an account, what it says on failure kept for why.
+bw_read() { bw_as "$@" 2>"$err"; }
+# After bw failed: a key that stopped working -- locked, or unlocked
+# elsewhere since -- exits 3, which tells bwu to unlock and run this again.
+# Here, not in bw_read, which runs in a command substitution's subshell.
+check_key() { bw_unlocks "$1" || { progress_done; exit 3; }; }
+
+# Who is given each of an organisation's collections, a line of JSON each,
+# added to details: a bw run for each, $jobs at a time, every answer in a file
+# of its own, in a directory only you can read. A run that failed side by side
+# is run again alone; one that fails then too is noted as unknown, with what
+# bw said.
+read_collections() {
+  local name=$1 oid=$2 oname=$3 cid finished detail started=0 n
+  shift 3
+  n=$#
+  work=$(mktemp -d -p "$run" bw-access.XXXXXX) || die "cannot make a directory in $run"
+  # One finished: off the list, and the count shown.
+  reap() {
+    finished=""
+    wait -n -p finished "${!running[@]}" || true
+    if [[ -n $finished && -n ${running[$finished]-} ]]; then
+      unset "running[$finished]"
+    else
+      running=()  # nothing left to wait for, whatever the list says
+    fi
+    progress "$oname: who is given each collection, $(( started - ${#running[@]} )) of $n"
+  }
+  for cid in "$@"; do
+    # The id names a file: a GUID, as bw gives it, and nothing else.
+    [[ $cid =~ ^[A-Za-z0-9-]+$ ]] || die "bw gave a collection id bwu does not know: $cid"
+    while (( ${#running[@]} >= jobs )); do reap; done
+    bw_as "$name" get org-collection "$cid" --organizationid "$oid" >"$work/$cid" 2>/dev/null &
+    running[$!]=1
+    started=$(( started + 1 ))
+  done
+  while (( ${#running[@]} )); do reap; done
+  for cid in "$@"; do
+    if detail=$(jq -ce 'select(.id) | {id, users: (.users // []), groups: (.groups // [])}' "$work/$cid" 2>/dev/null); then
+      details+=$detail$'\n'
+    elif detail=$(bw_read "$name" get org-collection "$cid" --organizationid "$oid"); then
+      details+=$(printf '%s' "$detail" | jq -c '{id, users: (.users // []), groups: (.groups // [])}')$'\n'
+    else
+      check_key "$name"
+      details+=$(jq -nc --arg id "$cid" --arg why "$(why)" '{id: $id, unknown: $why}')$'\n'
+    fi
+  done
+  [[ $work != "$run"/bw-access.* || ! -d $work || -L $work ]] || rm -rf -- "${work:?}"
+  work=""
+}
+
+# Every organisation each account is in, one JSON object a line: its
+# members, its collections with who is given each, the collections you are in,
+# and its items -- by name, type and collections, nothing more. The vault goes
+# from bw to jq through a pipe, and each list to jq on its stdin, never on a
+# command line, where ps would show it.
+# The cache, when it can be read -- written under this unlock -- and holds
+# every account unlocked now: its report, and when the server was read.
+report="" when="" cached=false
+if ! $update && [[ -f $BW_ACCESS_CACHE ]]; then
+  kept=$(age --decrypt -i <(printf '%s\n' "$BW_CACHE_KEY") "$BW_ACCESS_CACHE" 2>/dev/null |
+         jq -c --argjson want "$unlocked" '
+           select(.accounts as $have | all($want[]; . as $a | $have | index($a) != null))' 2>/dev/null) || kept=""
+  if [[ -n $kept ]]; then
+    report=$(printf '%s' "$kept" | jq -c '.report[]')$'\n'
+    when=$(printf '%s' "$kept" | jq -r '.cached')
+    cached=true
+  fi
+  unset kept
+fi
+
+seen=" "
+$cached || for name in "${names[@]}"; do
+  progress "$name: syncing with the server"
+  if ! bw_read "$name" sync >/dev/null; then
+    check_key "$name"
+    progress_done
+    die "$name could not sync with the server ($(why)) -- who can reach what comes from it alone"
+  fi
+  orgs=$(bw_read "$name" list organizations) ||
+    { check_key "$name"; progress_done; die "bw could not list $name's organisations ($(why))"; }
+  mine=$(bw_read "$name" list collections | jq -c 'map(.id)') ||
+    { check_key "$name"; progress_done; die "bw could not list $name's collections ($(why))"; }
+  while IFS=$'\t' read -r oid oname; do
+    [[ $seen != *" $oid "* ]] || continue
+    progress "$oname: members"
+    if ! org_members=$(bw_read "$name" list org-members --organizationid "$oid"); then
+      check_key "$name"
+      report+=$(jq -nc --arg account "$name" --arg name "$oname" \
+                  --arg note "$oname is left out: only its owners and admins may see who is in it ($(why))" \
+                  '{account: $account, name: $name, note: $note}')$'\n'
+      continue
+    fi
+    seen+="$oid "
+    progress "$oname: collections"
+    cols=$(bw_read "$name" list org-collections --organizationid "$oid") ||
+      { check_key "$name"; progress_done; die "bw could not list $oname's collections ($(why))"; }
+    details=""
+    mapfile -t cids < <(printf '%s' "$cols" | jq -r '.[].id')
+    (( ${#cids[@]} == 0 )) || read_collections "$name" "$oid" "$oname" "${cids[@]}"
+    progress "$oname: items"
+    items=$(bw_read "$name" list items --organizationid "$oid" |
+            jq -c 'map({id, name, type, collectionIds: (.collectionIds // [])})') ||
+      { check_key "$name"; progress_done; die "bw could not list $oname's items ($(why))"; }
+    report+=$(printf '%s\n' "$orgs" "$org_members" "$cols" "[${details//$'\n'/,}null]" "$items" "$mine" |
+              jq -sc --arg account "$name" --arg id "$oid" '
+                {account: $account, id: $id, name: (.[0][] | select(.id == $id) | .name),
+                 members: .[1], collections: .[2], details: (.[3] | map(select(.))),
+                 items: .[4], mine: .[5]}')$'\n' ||
+      { progress_done; die "bw gave $oname in a form bwu does not know"; }
+  done < <(printf '%s' "$orgs" | jq -r '.[] | [.id, .name] | @tsv')
+done
+progress_done
+
+# What was read, kept for the runs after this one.
+if ! $cached; then
+  when=$(date +%s)
+  recipient=$(printf '%s\n' "$BW_CACHE_KEY" | age-keygen -y) || die "the cache key is not an age key"
+  mkdir -p -- "$(dirname -- "$BW_ACCESS_CACHE")"
+  chmod 700 -- "$(dirname -- "$BW_ACCESS_CACHE")"
+  tmp=$(mktemp -- "$BW_ACCESS_CACHE.XXXXXX") || die "cannot write the cache in $(dirname -- "$BW_ACCESS_CACHE")"
+  if printf '%s' "$report" | jq -sc --argjson now "$when" --argjson accounts "$unlocked" \
+       '{cached: $now, accounts: $accounts, report: .}' | age --encrypt -r "$recipient" >"$tmp"; then
+    chmod 600 -- "$tmp"
+    mv -f -- "$tmp" "$BW_ACCESS_CACHE"
+    tmp=""
+  else
+    say "could not keep what was read -- the next run reads the server again"
+  fi
+fi
+
+# The accounts unlocked now -- the cache may hold one locked since -- and -a
+# and --org.
+report=$(printf '%s' "$report" | jq -c --argjson unlocked "$unlocked" --arg account "$account" --arg org "${org,,}" '
+  select(.account as $a | ($unlocked | index($a) != null) and ($account == "" or $a == $account)
+         and (.name | ascii_downcase | contains($org)))')$'\n' ||
+  die "could not narrow the report -- jq failed"
+if ! printf '%s' "$report" | jq -se 'any(.[]; .note | not)' >/dev/null; then
+  printf '%s' "$report" | jq -r '.note // empty' | sed 's/^/bwu access: /' >&2
+  die "no organisation to report on${org:+ whose name has '$org'}${account:+ in $account}"
+fi
+asof=$(date -d "@$when" '+%Y-%m-%d %H:%M')
+if $cached; then
+  asof="as the server had it at $asof, kept since -- --update reads it anew"
+else
+  asof="as the server had it at $asof"
+fi
+
+# The report -- an organisation a line, or a note about one left out: the
+# view as {columns, rows, notes, keep, gap} -- keep the
+# number of leading columns the table leaves blank where they repeat the row
+# above, gap how many of them start a block, a blank line before it -- and
+# that rendered in the format asked for, then a record separator, then the
+# notes.
+filters=$(printf '%s\n' ${members[@]+"${members[@]}"} | jq -Rsc 'split("\n") | map(select(length > 0) | ascii_downcase)')
+bold=false
+[[ -z $output && -t 1 ]] && bold=true
+rendered=$(printf '%s' "$report" | jq -rs \
+  --arg view "$view" --arg format "$format" --argjson bold "$bold" \
+  --argjson who "$filters" --arg item "${item,,}" --arg collection "${collection,,}" --arg asof "$asof" '
+  def role: {"0": "Owner", "1": "Admin", "2": "User", "3": "Manager", "4": "Custom"}[tostring] // "?";
+  def standing: {"-1": "revoked", "0": "invited", "1": "accepted"}[tostring];
+  def kind: {"1": "login", "2": "note", "3": "card", "4": "identity", "5": "SSH key"}[tostring] // "?";
+  # Does the text hold $part, case aside? An empty $part is no filter.
+  def holds($part): ($part | length) == 0 or (. // "" | ascii_downcase | contains($part));
+  def ident: .email // .name // .id;
+  def as_role: (.type | role) + (.status | standing | if . then " (\(.))" else "" end);
+  def matches: ($who | length) == 0
+    or (. as $m | any($who[]; . as $w | ($m.email | holds($w)) or ($m.name | holds($w))));
+  def group_label: "group \(.[0:8])";
+  # A right from its three flags, as the Admin Console names it.
+  def right:
+    if .manage then "Can manage"
+    elif .readOnly then (if .hidePasswords then "Can view except passwords" else "Can view" end)
+    else (if .hidePasswords then "Can edit except passwords" else "Can edit" end) end;
+  def code:
+    (if .manage then "manage" elif .readOnly then "view" else "edit" end)
+    + (if .hidePasswords and (.manage | not) then "*" else "" end);
+  def rank:
+    if .manage then 5 elif .readOnly then (if .hidePasswords then 1 else 2 end)
+    else (if .hidePasswords then 3 else 4 end) end;
+  # One item given several times, added up as Bitwarden adds it up.
+  def merged:
+    {readOnly: all(.[]; .readOnly), hidePasswords: all(.[]; .hidePasswords), manage: any(.[]; .manage)};
+  def plural($one; $many): if length == 1 then $one else $many end;
+  # The notes about organisations left out, apart from the organisations.
+  (map(.note // empty)) as $left_out
+  | map(select(.note | not))
+
+  # Each organisation, its members and collections sorted, each collection
+  # with who is given it and how many of your items are in it -- "?" when you
+  # are not in it, so that its items are not yours to count.
+  | map(. as $o
+      | ($o.details | map({key: .id, value: .}) | from_entries) as $d
+      | .members |= sort_by(ident | ascii_downcase)
+      | .byid = (.members | map({key: .id, value: .}) | from_entries)
+      | .collections |= (map(.id as $c
+                             | . + ($d[$c] // {unknown: "not read"})
+                             | .users = (.users // []) | .groups = (.groups // [])
+                             | .mine = ($o.mine | index($c) != null)
+                             | .count = (if .mine then [$o.items[] | select(.collectionIds | index($c) != null)] | length | tostring
+                                         else "?" end))
+                         | sort_by(.name | ascii_downcase)))
+  | sort_by(.name | ascii_downcase) as $orgs
+
+  | ([$asof] + $left_out + if ($who | length) > 0 and ([$orgs[].members[] | select(matches)] | length) == 0
+     then ["no member matches \($who | join(" or "))"] else [] end) as $nomatch
+  | ([$orgs[] | .name as $n | .collections[] | select(.name | holds($collection)) | select(.unknown)
+      | "\($n)/\(.name): who is given it could not be read -- \(.unknown)"]) as $unread
+
+  | if $view == "collections" then
+      {columns: ["ORGANISATION", "COLLECTION", "ITEMS", "MEMBER", "NAME", "ROLE", "RIGHT"],
+       keep: 3, gap: 3,
+       rows: [$orgs[] as $o | $o.collections[] | select(.name | holds($collection)) as $c
+              | [$o.name, $c.name, $c.count] as $at
+              | if $c.unknown then [$at + ["?", "", "", "?"]]
+                else ([$c.users[] | . as $g | $o.byid[.id] // empty | select(matches)
+                       | {by: [-($g | rank), (ident | ascii_downcase)],
+                          row: $at + [ident, .name // "", as_role, ($g | right)]}]
+                      + (if ($who | length) == 0
+                         then [$c.groups[] | {by: [-rank, "~" + .id], row: $at + [(.id | group_label), "", "group", right]}]
+                         else [] end)
+                      | sort_by(.by) | map(.row)
+                      | if length == 0 and ($who | length) == 0 then [$at + ["(nobody)", "", "", ""]] else . end)
+                end | .[]],
+       notes: $nomatch + $unread
+         + (if ($who | length) == 0 and any($orgs[].collections[]; .groups | length > 0)
+            then ["a group shows by the start of its id: bw can neither name a group nor say who is in it"] else [] end)}
+
+    elif $view == "members" then
+      # Each member, A to Z across the organisations, and the collections
+      # given to them -- or a row saying they have none.
+      [$orgs[] as $o | $o.members[] | select(matches) as $m
+       | ([$o.collections[] | select(.name | holds($collection)) as $c
+           | $c.users[] | select(.id == $m.id)
+           | {at: [($c.name | ascii_downcase)], cells: [$c.name, $c.count, right]}]
+          | if length == 0 and $collection == "" then [{at: [""], cells: ["(none)", "", ""], none: true}] else . end)[]
+       | {by: [($m | ident | ascii_downcase), ($o.name | ascii_downcase)] + .at,
+          none: (.none // false), admin: ($m.type == 0 or $m.type == 1),
+          row: [($m | ident), $m.name // "", ($m | as_role), $o.name] + .cells}]
+      | sort_by(.by) as $lines
+      | {columns: ["MEMBER", "NAME", "ROLE", "ORGANISATION", "COLLECTION", "ITEMS", "RIGHT"],
+         keep: 4, gap: 3,
+         rows: [$lines[].row],
+         notes: $nomatch + $unread
+           + (if any($lines[]; .none and .admin)
+              then ["an owner or admin with no collections may still reach them through the Admin Console, as the organisation allows"]
+              else [] end)
+           + [$orgs[] | .name as $n | [.collections[] | select(.name | holds($collection)) | select(.groups | length > 0) | .name]
+              | select(length > 0)
+              | "\($n): \(join(", ")) \(plural("is"; "are")) given to groups too -- bw cannot say who is in a group, so a member given one only through a group is missing from it here"]}
+
+    elif $view == "items" then
+      [$orgs[] as $o
+       | ($o.collections | map({key: .id, value: .}) | from_entries) as $cols
+       | $o.members[] | select(matches) as $m
+       | {member: $m, org: $o.name,
+          rows: [$o.items[] | select(.name | holds($item))
+                 | select(any(.collectionIds[]; ($cols[.] // {}) | .name | holds($collection))) as $i
+                 | [$i.collectionIds[] | $cols[.] // empty | {via: .name} + (.users[] | select(.id == $m.id))]
+                 | select(length > 0)
+                 | {by: [($i.name | ascii_downcase), $i.id],
+                    row: [($m | ident), $m.name // "", ($m | as_role), $o.name, $i.name, ($i.type | kind),
+                          (merged | right), (map(.via) | unique | join(", "))]}]
+                | sort_by(.by) | map(.row)}] as $blocks
+      | [$orgs[] as $o | [$o.collections[] | select(.name | holds($collection))]
+         | {org: $o.name,
+            grouped: [.[] | select(.groups | length > 0) | .name],
+            unseen: [.[] | select((.mine | not) and (.unknown | not)
+                                  and any(.users[]; ($o.byid[.id] // {}) | matches)) | .name]}] as $gaps
+      | {columns: ["MEMBER", "NAME", "ROLE", "ORGANISATION", "ITEM", "TYPE", "RIGHT", "THROUGH"],
+         keep: 4, gap: 3,
+         rows: [$blocks[].rows[]],
+         notes: $nomatch + $unread
+           + [$blocks[] | select(.rows | length == 0)
+              | "\(.member | ident), \(.member | as_role), reaches nothing in \(.org)"
+                + (if $item != "" or $collection != "" then " that --item and --collection let through"
+                   else " through collections given to them" end)
+                + (if .member.type == 0 or .member.type == 1
+                   then " -- an owner or admin may still reach items through the Admin Console, as the organisation allows"
+                   else "" end)]
+           + [$gaps[] | select(.grouped | length > 0)
+              | "\(.org): \(.grouped | join(", ")) \(.grouped | plural("is"; "are")) given to groups too -- bw cannot say who is in a group, so what members reach through one is missing here"]
+           + [$gaps[] | select(.unseen | length > 0)
+              | "\(.org): you are not in \(.unseen | join(", ")), so \(.unseen | plural("its"; "their")) items are missing here -- bwu access --collections shows who is given \(.unseen | plural("it"; "them"))"]}
+
+    else
+      # The members, across every organisation, by email: a column each --
+      # by the part before the @ on a terminal, when that tells them apart.
+      ([$orgs[].members[] | select(matches)] | unique_by(ident | ascii_downcase) | sort_by(ident | ascii_downcase)) as $people
+      | (if ($who | length) == 0
+         then [$orgs[].collections[] | select(.name | holds($collection)) | .groups[].id] | unique else [] end) as $groups
+      | ($people | map(ident | split("@")[0])) as $short
+      | ($format == "table" and ($short | unique | length) == ($short | length)) as $shortened
+      | {columns: (["ORGANISATION", "COLLECTION", "ITEMS"]
+                   + (if $shortened then $short else $people | map(ident) end)
+                   + ($groups | map(group_label))),
+         keep: 1, gap: 1,
+         rows: [$orgs[] as $o | $o.collections[] | select(.name | holds($collection)) as $c
+                | [$o.name, $c.name, $c.count]
+                  + [$people[] | ident as $l
+                     | if $c.unknown then "?"
+                       else [$c.users[] | select((($o.byid[.id] // {}) | ident) == $l)]
+                            | if length > 0 then merged | code else "" end end]
+                  + [$groups[] as $g
+                     | if $c.unknown then "?"
+                       else [$c.groups[] | select(.id == $g)]
+                            | if length > 0 then merged | code else "" end end]],
+         notes: $nomatch + $unread
+           + ["manage = Can manage, edit = Can edit, view = Can view; * except passwords; ? could not be read"]
+           + (if $shortened then
+                [$people[] | . as $p
+                 | "\($p | ident | split("@")[0]) = \($p | ident)\(if $p.name then " (" + $p.name + ")" else "" end): "
+                   + ([$orgs[] as $o | $o.members[] | select(ident == ($p | ident)) | "\(as_role) in \($o.name)"] | join(", "))]
+              else [] end)
+           + (if ($groups | length) > 0
+              then ["a group shows by the start of its id: bw can neither name a group nor say who is in it"] else [] end)}
+    end
+
+  # Rendered. Control characters in a name -- a newline, an escape that
+  # would reach the terminal -- become spaces.
+  | .rows |= map(map(gsub("[[:cntrl:]]"; " ")))
+  | . as $t
+  | if $format == "json" then
+      {rows: [$t.rows[] | [$t.columns, .] | transpose
+              | map({key: (.[0] | ascii_downcase), value: .[1]}) | from_entries
+              | if .items then .items |= (tonumber? // .) else . end],
+       notes: $t.notes} | tojson
+    elif $format == "csv" then [$t.columns] + $t.rows | map(@csv) | join("\n")
+    elif $format == "tsv" then [$t.columns] + $t.rows | map(@tsv) | join("\n")
+    elif $format == "md" then
+      ([$t.columns, ($t.columns | map("---"))] + $t.rows
+       | map("| " + (map(gsub("\\|"; "\\|") | if . == "" then " " else . end) | join(" | ")) + " |")
+       | join("\n"))
+      + (if ($t.notes | length) > 0 then "\n\n" + ($t.notes | map("- " + .) | join("\n")) else "" end)
+    else
+      # Columns as wide as their widest cell, two spaces between, a rule under
+      # the heading; leading cells left blank where they repeat the row above,
+      # and a blank line before a block.
+      ([$t.columns] + $t.rows | [range(0; $t.columns | length) as $c | map(.[$c] | length) | max]) as $w
+      | def line: . as $r | [range(0; length) as $c | $r[$c] + " " * ($w[$c] - ($r[$c] | length))]
+                  | join("  ") | sub(" +$"; "");
+        ($t.columns | line | if $bold then "\u001b[1m" + . + "\u001b[0m" else . end) as $head
+      | ($w | map("-" * .) | join("  ")) as $rule
+      | [range(0; $t.rows | length) as $r
+         | $t.rows[$r] as $row
+         | (if $r > 0 then $t.rows[$r - 1] else null end) as $prev
+         | (if $prev != null and $row[0:$t.gap] != $prev[0:$t.gap] then "\n" else "" end)
+           + ([range(0; $row | length) as $c
+               | if $prev != null and $c < $t.keep and $row[0:$c + 1] == $prev[0:$c + 1] then "" else $row[$c] end]
+              | line)]
+      | [$head, $rule] + . + (if ($t.rows | length) == 0 then ["(nothing matches)"] else [] end)
+      | join("\n")
+    end
+    + "\n\u001e" + ($t.notes | join("\n"))') ||
+  die "could not make the report -- jq failed"  # not jq's own status: its 3 would have bwu unlock again
+
+notes=${rendered##*$'\x1e'}
+body=${rendered%$'\x1e'*}
+# The notes go with a table or Markdown written to a file -- whoever reads it
+# needs them as much as you; otherwise to stderr, out of what is piped on.
+if [[ -n $notes && -n $output && $format == table ]]; then
+  body+=$'\n'$(printf '%s\n' "$notes" | sed 's/^/note: /')$'\n'
+fi
+if [[ -n $output ]]; then
+  tmp=$(mktemp -- "$output.XXXXXX") || die "cannot write in $(dirname -- "$output")"
+  printf '%s' "$body" >"$tmp" || die "could not write $output"
+  mv -f -- "$tmp" "$output"
+  tmp=""
+  say "written to $output, as $format"
+else
+  printf '%s' "$body"
+fi
+[[ -z $notes ]] || [[ -n $output && ( $format == table || $format == md ) ]] ||
+  printf '%s\n' "$notes" | sed 's/^/note: /' >&2
