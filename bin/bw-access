@@ -10,6 +10,7 @@
 #   bwu access --item "aws root"   # who can reach the items of that name
 #   bwu access --members       # each member, A to Z: their collections, rights
 #   bwu access --matrix        # collections down, members across
+#   bwu access --no-owners     # any of these without the group Owners' members
 #   bwu access -o access.csv   # any of these, written to a file
 #
 # Run through bwu, the shell function in shell/bashrc, which unlocks the
@@ -42,15 +43,20 @@
 # as long as it runs, any program of yours could read the whole vault through
 # it -- the very thing bwu keeps the session keys from.)
 #
-# An item in several collections is reached through each of them that the
-# member has, and the rights add up the way Bitwarden adds them: editing in
-# any of them is editing, passwords seen in any of them are seen, and manage
-# in any is manage.
+# A collection given to a group is given to everyone in it. bw cannot say
+# who that is, so this asks the organisation's Public API, with its API key,
+# kept in the vault (read_groups below). A member then reaches a collection
+# directly, through groups, or both, and the VIA column says which.
 #
-# What bw cannot say, and this then cannot either:
-#   - who is in a group. A group given a collection is shown as a group, by the
-#     start of its id; what members reach through it is missing from the
-#     per-member view, which says so.
+# Whatever reaches a member more than once -- an item in several collections,
+# a collection given to them and to a group of theirs -- adds up the way
+# Bitwarden adds it up: editing through any of them is editing, passwords
+# seen through any are seen, and manage through any is manage.
+#
+# What this cannot say:
+#   - who is in a group, without the API key: a group then shows as a group,
+#     by the start of its id, and what members reach through it is missing,
+#     which a note says, with how to add the key.
 #   - an organisation's collection management setting, which decides whether
 #     owners and admins can reach collections they are not in through the
 #     Admin Console. They are shown with what they are given, like anyone,
@@ -75,9 +81,9 @@ ${b}bwu access${r} -- who in an organisation can reach what, and with which righ
 ${b}Usage${r}
   bwu access [options] [member...]
 
-  With no member: each collection, the members and groups given it, and their
-  rights. With members: each item they can reach, their rights on it, and the
-  collections it comes through. A member is matched by any part of the email
+  With no member: each collection, the members who can reach it, their rights,
+  and whether directly or through a group. With members: each item they can
+  reach, their rights on it, and the collections it comes through. A member is matched by any part of the email
   or name, so @contractor.io matches everyone there.
 
 ${b}Views${r}
@@ -94,6 +100,8 @@ ${b}Filters${r}
       --collection TEXT
                       only collections whose name has TEXT
       --org TEXT      only organisations whose name has TEXT
+      --no-owners     leave out everyone in the group called Owners -- a note
+                      says who; it needs the API key (Groups, below)
   -a, --account NAME  only that account's organisations
 
 ${b}Output${r}
@@ -117,6 +125,7 @@ ${b}Examples${r}
   bwu access @superhands.ee --csv     everyone there's, as CSV on stdout
   bwu access --item "aws root"        who can reach AWS root
   bwu access --matrix -o access.md    the grid, for a wiki page
+  bwu access --members --no-owners    everyone but the Owners group
   bwu access -o ~/access.csv          the overview, for a spreadsheet
 
 ${b}How fresh it is${r}
@@ -125,9 +134,16 @@ ${b}How fresh it is${r}
   lock. The report says when the server was read; --update reads it
   again.
 
+${b}Groups${r}
+  A collection given to a group is given to everyone in it. bw cannot say who
+  that is, so bwu asks the organisation's Public API (Teams and Enterprise
+  plans), with its API key -- kept in Bitwarden as a login whose username is
+  the key's client_id, organization.<id>, and whose password its
+  client_secret, from Admin Console > Settings > Organization info > API key.
+  Without it, a group shows as a group, and a note says what is missing.
+
 ${b}What it cannot see${r}
-  Who is in a group: access through a group shows on the collection, not on
-  the member. Collections you are not in: who can reach them shows, but not
+  Collections you are not in: who can reach them shows, but not
   what is in them. Organisations you are not an owner or admin of: Bitwarden
   shows their members to owners and admins alone.
 EOF
@@ -142,6 +158,7 @@ die() { echo "bwu access: $*" >&2; exit 1; }
 say() { echo "bwu access: $*" >&2; }
 
 view="" account="" org="" item="" collection="" format="" output="" force=false update=false jobs=8
+no_owners=false
 members=()
 # An option's value: the next word, which must be there.
 value() { (( $2 >= 2 )) || die "$1 takes a value"; }
@@ -157,6 +174,7 @@ while (( $# )); do
     --collection=*) collection=${1#*=}; shift ;;
     --matrix)      view=matrix; shift ;;
     --members)     view=members; shift ;;
+    --no-owners)   no_owners=true; shift ;;
     --items)       view=items; shift ;;
     --collections) view=collections; shift ;;
     --csv|--tsv|--md|--json) format=${1#--}; shift ;;
@@ -198,7 +216,7 @@ fi
 format=${format:-table}
 [[ $jobs =~ ^[1-9][0-9]?$ ]] || die "--jobs takes a number from 1 to 99"
 
-for tool in bw jq age age-keygen; do
+for tool in bw jq age age-keygen curl; do
   command -v "$tool" >/dev/null || die "$tool is not installed"
 done
 
@@ -287,11 +305,101 @@ read_collections() {
   work=""
 }
 
-# Every organisation each account is in, one JSON object a line: its
-# members, its collections with who is given each, the collections you are in,
-# and its items -- by name, type and collections, nothing more. The vault goes
-# from bw to jq through a pipe, and each list to jq on its stdin, never on a
-# command line, where ps would show it.
+# Who is in each of an organisation's groups, into groups_json: {groups: [{id,
+# name, members}]}, the members by the ids bw gives them -- or {why}, when it
+# cannot be had, "nokey" when there is no key to ask with. bw cannot say: it
+# names a collection's groups by id, and no more. So this asks the Public API
+# of the organisation, with its API key -- kept in the vault as a login whose
+# username is the key's client_id, organization.<the organisation's id>, and
+# whose password is its client_secret. Teams and Enterprise organisations have
+# one; only those have groups. The secret goes to curl on its stdin, and the
+# token it gets in a header read from a pipe -- neither on a command line,
+# where ps would show it.
+api="" token=""
+api_get() { curl -sS --fail --max-time 30 -H @<(printf 'Authorization: Bearer %s\n' "$token") "$api$1" 2>"$err"; }
+read_groups() {
+  local name=$1 oid=$2 oname=$3 key server identity list gid i=0 n ids lines=""
+  groups_json=""
+  progress "$oname: the API key"
+  key=$(bw_read "$name" list items --search "organization.$oid" |
+        jq -c --arg u "organization.$oid" '
+          [.[] | select(.type == 1 and ((.login.username // "") | ascii_downcase) == $u)]
+          | {count: length, name: (.[0].name // ""),
+             secret: (.[0].login.password // "" | gsub("^\\s+|\\s+$"; ""))}') ||
+    { check_key "$name"; groups_json=$(jq -nc --arg why "bw could not search the vault for its API key ($(why))" '{why: $why}'); return; }
+  if [[ $(printf '%s' "$key" | jq -r '.count') == 0 ]]; then
+    groups_json='{"why":"nokey"}'
+    return
+  fi
+  # The server bw uses; Bitwarden's own clouds keep the API and the identity
+  # server on hosts of their own, a server of your own under paths.
+  server=$(bw_read "$name" status | jq -r '.serverUrl // ""') || server=""
+  server=${server%/}
+  case $server in
+    ""|https://vault.bitwarden.com|https://bitwarden.com)
+      api=https://api.bitwarden.com identity=https://identity.bitwarden.com ;;
+    https://vault.bitwarden.eu|https://bitwarden.eu)
+      api=https://api.bitwarden.eu identity=https://identity.bitwarden.eu ;;
+    *)
+      api=$server/api identity=$server/identity ;;
+  esac
+  # The secret, trimmed of the spaces and newlines a paste brings along, and
+  # the body made with jq -j: curl sends --data-binary as it is, and the
+  # newline jq -r ends with would be taken as part of the secret. What
+  # the identity server answers is kept whole, a token or the reason it gives
+  # none -- invalid_client for an id and secret that are not a pair -- and the
+  # HTTP status after it.
+  progress "$oname: signing in to its Public API"
+  answer=$(printf '%s' "$key" |
+           jq -j --arg id "organization.$oid" '"grant_type=client_credentials&scope=api.organization&client_id=\($id | @uri)&client_secret=\(.secret | @uri)"' |
+           curl -sS --max-time 30 -w '\n%{http_code}' -H 'Content-Type: application/x-www-form-urlencoded' \
+             --data-binary @- "$identity/connect/token" 2>"$err") || answer=""
+  token=$(printf '%s' "${answer%$'\n'*}" | jq -r '.access_token // empty' 2>/dev/null) || token=""
+  if [[ -z $token ]]; then
+    local reason item_name
+    item_name=$(printf '%s' "$key" | jq -r .name)
+    if [[ -z $answer ]]; then
+      reason="$identity did not answer: $(why)"
+    else
+      reason=$(printf '%s' "${answer%$'\n'*}" |
+               jq -r '[.error, .error_description, .ErrorModel.Message] | map(select(. != null and . != "")) | join(": ")' 2>/dev/null) || reason=""
+      reason="$identity said ${reason:-nothing it explained}, HTTP ${answer##*$'\n'}"
+    fi
+    case $reason in
+      *invalid_client*)
+        reason+=" -- the username or password of \"$item_name\" is not the client_id and client_secret of the API key of $oname; compare them with Admin Console > Settings > Organization info > API key, and note that rotating the key there makes the one kept here worthless" ;;
+    esac
+    groups_json=$(jq -nc --arg why "the API key in \"$item_name\" was not taken: $reason" '{why: $why}')
+    unset answer key
+    return
+  fi
+  unset answer
+  unset key
+  progress "$oname: its groups"
+  if ! list=$(api_get /public/groups); then
+    groups_json=$(jq -nc --arg why "the Public API would not list them ($(why))" '{why: $why}')
+    token=""
+    return
+  fi
+  n=$(printf '%s' "$list" | jq '(.data // .) | length')
+  while IFS= read -r gid; do
+    i=$(( i + 1 ))
+    progress "$oname: who is in each group, $i of $n"
+    [[ $gid =~ ^[A-Za-z0-9-]+$ ]] || { groups_json='{"why":"the Public API gave a group id bwu does not know"}'; token=""; return; }
+    if ! ids=$(api_get "/public/groups/$gid/member-ids"); then
+      groups_json=$(jq -nc --arg why "the Public API would not say who is in a group ($(why))" '{why: $why}')
+      token=""
+      return
+    fi
+    lines+=$(printf '%s' "$ids" | jq -c --arg id "$gid" '{id: $id, members: (if type == "array" then . else (.data // []) end)}')$'\n'
+  done < <(printf '%s' "$list" | jq -r '(.data // .)[].id')
+  token=""
+  groups_json=$(printf '%s\n' "$list" "[${lines//$'\n'/,}null]" | jq -sc '
+    (.[1] | map(select(.)) | map({key: .id, value: .members}) | from_entries) as $m
+    | {groups: [(.[0].data // .[0])[] | {id, name, members: ($m[.id] // [])}]}') ||
+    groups_json='{"why":"the Public API gave its groups in a form bwu does not know"}'
+}
+
 # The cache, when it can be read -- written under this unlock -- and holds
 # every account unlocked now: its report, and when the server was read.
 report="" when="" cached=false
@@ -307,6 +415,11 @@ if ! $update && [[ -f $BW_ACCESS_CACHE ]]; then
   unset kept
 fi
 
+# Every organisation each account is in, one JSON object a line: its
+# members, its collections with who is given each, who is in its groups, the
+# collections you are in, and its items -- by name, type and collections,
+# nothing more. The vault goes from bw to jq through a pipe, and each list to
+# jq on its stdin, never on a command line, where ps would show it.
 seen=" "
 $cached || for name in "${names[@]}"; do
   progress "$name: syncing with the server"
@@ -336,15 +449,20 @@ $cached || for name in "${names[@]}"; do
     details=""
     mapfile -t cids < <(printf '%s' "$cols" | jq -r '.[].id')
     (( ${#cids[@]} == 0 )) || read_collections "$name" "$oid" "$oname" "${cids[@]}"
+    # Groups only when a collection is given to one.
+    groups_json='{"groups":[]}'
+    if printf '%s' "$details" | jq -se 'any(.[]; (.groups // []) | length > 0)' >/dev/null; then
+      read_groups "$name" "$oid" "$oname"
+    fi
     progress "$oname: items"
     items=$(bw_read "$name" list items --organizationid "$oid" |
             jq -c 'map({id, name, type, collectionIds: (.collectionIds // [])})') ||
       { check_key "$name"; progress_done; die "bw could not list $oname's items ($(why))"; }
-    report+=$(printf '%s\n' "$orgs" "$org_members" "$cols" "[${details//$'\n'/,}null]" "$items" "$mine" |
+    report+=$(printf '%s\n' "$orgs" "$org_members" "$cols" "[${details//$'\n'/,}null]" "$items" "$mine" "$groups_json" |
               jq -sc --arg account "$name" --arg id "$oid" '
                 {account: $account, id: $id, name: (.[0][] | select(.id == $id) | .name),
                  members: .[1], collections: .[2], details: (.[3] | map(select(.))),
-                 items: .[4], mine: .[5]}')$'\n' ||
+                 items: .[4], mine: .[5], groupList: (.[6].groups // null), groupsWhy: (.[6].why // null)}')$'\n' ||
       { progress_done; die "bw gave $oname in a form bwu does not know"; }
   done < <(printf '%s' "$orgs" | jq -r '.[] | [.id, .name] | @tsv')
 done
@@ -395,7 +513,8 @@ bold=false
 [[ -z $output && -t 1 ]] && bold=true
 rendered=$(printf '%s' "$report" | jq -rs \
   --arg view "$view" --arg format "$format" --argjson bold "$bold" \
-  --argjson who "$filters" --arg item "${item,,}" --arg collection "${collection,,}" --arg asof "$asof" '
+  --argjson who "$filters" --arg item "${item,,}" --arg collection "${collection,,}" --arg asof "$asof" \
+  --argjson no_owners "$no_owners" '
   def role: {"0": "Owner", "1": "Admin", "2": "User", "3": "Manager", "4": "Custom"}[tostring] // "?";
   def standing: {"-1": "revoked", "0": "invited", "1": "accepted"}[tostring];
   def kind: {"1": "login", "2": "note", "3": "card", "4": "identity", "5": "SSH key"}[tostring] // "?";
@@ -403,8 +522,11 @@ rendered=$(printf '%s' "$report" | jq -rs \
   def holds($part): ($part | length) == 0 or (. // "" | ascii_downcase | contains($part));
   def ident: .email // .name // .id;
   def as_role: (.type | role) + (.status | standing | if . then " (\(.))" else "" end);
-  def matches: ($who | length) == 0
-    or (. as $m | any($who[]; . as $w | ($m.email | holds($w)) or ($m.name | holds($w))));
+  # A member the filters let through: not left out by --no-owners, and
+  # matching a member given, if any were.
+  def matches: (.skipped | not)
+    and (($who | length) == 0
+         or (. as $m | any($who[]; . as $w | ($m.email | holds($w)) or ($m.name | holds($w)))));
   def group_label: "group \(.[0:8])";
   # A right from its three flags, as the Admin Console names it.
   def right:
@@ -417,27 +539,50 @@ rendered=$(printf '%s' "$report" | jq -rs \
   def rank:
     if .manage then 5 elif .readOnly then (if .hidePasswords then 1 else 2 end)
     else (if .hidePasswords then 3 else 4 end) end;
-  # One item given several times, added up as Bitwarden adds it up.
+  # Several grants of one thing -- collections, a group and the member
+  # themselves -- added up as Bitwarden adds them up.
   def merged:
     {readOnly: all(.[]; .readOnly), hidePasswords: all(.[]; .hidePasswords), manage: any(.[]; .manage)};
+  # Where the grants come from, as a cell: direct, and the groups.
+  def vias: map(.via) | unique | join(", ");
   def plural($one; $many): if length == 1 then $one else $many end;
+  # Names, the first few of them when there are many.
+  def some_of: if length > 5 then (.[0:5] | join(", ")) + " and \(length - 5) more" else join(", ") end;
   # The notes about organisations left out, apart from the organisations.
   (map(.note // empty)) as $left_out
   | map(select(.note | not))
 
-  # Each organisation, its members and collections sorted, each collection
-  # with who is given it and how many of your items are in it -- "?" when you
-  # are not in it, so that its items are not yours to count.
+  # Each organisation, its members and collections sorted. Each collection
+  # with how many of your items are in it -- "?" when you are not in it, so
+  # that its items are not yours to count -- and its access: for each member
+  # given it, by id, the grants that give it, each saying where it comes from
+  # -- direct, or a group. A group counts for its members only when who is in
+  # it is known (groupList); otherwise it stays a group, by the start of its id.
   | map(. as $o
       | ($o.details | map({key: .id, value: .}) | from_entries) as $d
-      | .members |= sort_by(ident | ascii_downcase)
+      | (if $o.groupList then $o.groupList | map({key: (.id | ascii_downcase), value: .}) | from_entries
+         else null end) as $g
+      # --no-owners: everyone in the group called Owners, left out.
+      | (if $no_owners and $o.groupList
+         then [$o.groupList[] | select(.name | ascii_downcase == "owners") | .members[] | ascii_downcase] | unique
+         else [] end) as $skip
+      | .members |= (map(.id |= ascii_downcase | .skipped = (.id as $i | $skip | index($i) != null))
+                     | sort_by(ident | ascii_downcase))
       | .byid = (.members | map({key: .id, value: .}) | from_entries)
       | .collections |= (map(.id as $c
                              | . + ($d[$c] // {unknown: "not read"})
                              | .users = (.users // []) | .groups = (.groups // [])
                              | .mine = ($o.mine | index($c) != null)
                              | .count = (if .mine then [$o.items[] | select(.collectionIds | index($c) != null)] | length | tostring
-                                         else "?" end))
+                                         else "?" end)
+                             | .access = ([(.users[] | {id: (.id | ascii_downcase), via: "direct", readOnly, hidePasswords, manage}),
+                                           (if $g then
+                                              .groups[] | . as $grant | ($g[.id | ascii_downcase] // empty) as $grp
+                                              | $grp.members[]
+                                              | {id: ascii_downcase, via: "group \($grp.name)", readOnly: $grant.readOnly,
+                                                 hidePasswords: $grant.hidePasswords, manage: $grant.manage}
+                                            else empty end)]
+                                         | group_by(.id) | map({key: .[0].id, value: .}) | from_entries))
                          | sort_by(.name | ascii_downcase)))
   | sort_by(.name | ascii_downcase) as $orgs
 
@@ -445,48 +590,70 @@ rendered=$(printf '%s' "$report" | jq -rs \
      then ["no member matches \($who | join(" or "))"] else [] end) as $nomatch
   | ([$orgs[] | .name as $n | .collections[] | select(.name | holds($collection)) | select(.unknown)
       | "\($n)/\(.name): who is given it could not be read -- \(.unknown)"]) as $unread
+  # What --no-owners left out, or why it could not.
+  | (if $no_owners then
+       [$orgs[] | . as $o
+        | if .groupList == null then
+            "--no-owners: who is in the groups of \(.name) is not known, so no one there is left out"
+          elif any(.groupList[]; .name | ascii_downcase == "owners") | not then
+            "--no-owners: \(.name) has no group called Owners, so no one there is left out"
+            + (if (.groupList | length) > 0 then " -- its groups: \([.groupList[].name] | some_of)" else "" end)
+          else
+            [.members[] | select(.skipped) | ident] as $left
+            | "--no-owners: left out of \(.name), as the group Owners: "
+              + (if ($left | length) == 0 then "nobody -- it has no members" else $left | join(", ") end)
+          end]
+     else [] end) as $skipnotes
+  # Groups whose members are not known: what is missing, and how to have it.
+  | [$orgs[] | select(.groupList == null)
+     | [.collections[] | select(.name | holds($collection)) | select(.groups | length > 0) | .name] as $given
+     | select($given | length > 0)
+     | "\(.name): \($given | some_of) \($given | plural("is"; "are")) given to groups, and "
+       + (if .groupsWhy == "nokey" then
+            "bw cannot say who is in a group, so access through one is missing here. To count it, keep the API key of the organisation in Bitwarden as a login -- username its client_id, organization.\(.id), password its client_secret, from Admin Console > Settings > Organization info > API key -- then run bwu access --update"
+          elif .groupsWhy then "who is in them could not be read -- \(.groupsWhy) -- so access through one is missing here"
+          else "who is in them was not read when this was kept -- bwu access --update reads it" end)] as $groupnotes
 
   | if $view == "collections" then
-      {columns: ["ORGANISATION", "COLLECTION", "ITEMS", "MEMBER", "NAME", "ROLE", "RIGHT"],
+      {columns: ["ORGANISATION", "COLLECTION", "ITEMS", "MEMBER", "NAME", "ROLE", "RIGHT", "VIA"],
        keep: 3, gap: 3,
        rows: [$orgs[] as $o | $o.collections[] | select(.name | holds($collection)) as $c
               | [$o.name, $c.name, $c.count] as $at
-              | if $c.unknown then [$at + ["?", "", "", "?"]]
-                else ([$c.users[] | . as $g | $o.byid[.id] // empty | select(matches)
-                       | {by: [-($g | rank), (ident | ascii_downcase)],
-                          row: $at + [ident, .name // "", as_role, ($g | right)]}]
-                      + (if ($who | length) == 0
-                         then [$c.groups[] | {by: [-rank, "~" + .id], row: $at + [(.id | group_label), "", "group", right]}]
+              | if $c.unknown then [$at + ["?", "", "", "?", ""]]
+                else ([$c.access | to_entries[] | .value as $grants | $o.byid[.key] // empty | select(matches)
+                       | {by: [-($grants | merged | rank), (ident | ascii_downcase)],
+                          row: $at + [ident, .name // "", as_role, ($grants | merged | right), ($grants | vias)]}]
+                      + (if ($who | length) == 0 and $o.groupList == null
+                         then [$c.groups[] | {by: [-rank, "~" + .id], row: $at + [(.id | group_label), "", "group", right, ""]}]
                          else [] end)
                       | sort_by(.by) | map(.row)
-                      | if length == 0 and ($who | length) == 0 then [$at + ["(nobody)", "", "", ""]] else . end)
+                      | if length == 0 and ($who | length) == 0 then
+                          [$at + [(if any($c.access | keys[]; $o.byid[.].skipped // false) then "(Owners only)" else "(nobody)" end),
+                                  "", "", "", ""]]
+                        else . end)
                 end | .[]],
-       notes: $nomatch + $unread
-         + (if ($who | length) == 0 and any($orgs[].collections[]; .groups | length > 0)
-            then ["a group shows by the start of its id: bw can neither name a group nor say who is in it"] else [] end)}
+       notes: $nomatch + $skipnotes + $unread + $groupnotes}
 
     elif $view == "members" then
       # Each member, A to Z across the organisations, and the collections
-      # given to them -- or a row saying they have none.
+      # they can reach -- or a row saying they have none.
       [$orgs[] as $o | $o.members[] | select(matches) as $m
        | ([$o.collections[] | select(.name | holds($collection)) as $c
-           | $c.users[] | select(.id == $m.id)
-           | {at: [($c.name | ascii_downcase)], cells: [$c.name, $c.count, right]}]
-          | if length == 0 and $collection == "" then [{at: [""], cells: ["(none)", "", ""], none: true}] else . end)[]
+           | ($c.access[$m.id] // empty) as $grants
+           | {at: [($c.name | ascii_downcase)], cells: [$c.name, $c.count, ($grants | merged | right), ($grants | vias)]}]
+          | if length == 0 and $collection == "" then [{at: [""], cells: ["(none)", "", "", ""], none: true}] else . end)[]
        | {by: [($m | ident | ascii_downcase), ($o.name | ascii_downcase)] + .at,
           none: (.none // false), admin: ($m.type == 0 or $m.type == 1),
           row: [($m | ident), $m.name // "", ($m | as_role), $o.name] + .cells}]
       | sort_by(.by) as $lines
-      | {columns: ["MEMBER", "NAME", "ROLE", "ORGANISATION", "COLLECTION", "ITEMS", "RIGHT"],
+      | {columns: ["MEMBER", "NAME", "ROLE", "ORGANISATION", "COLLECTION", "ITEMS", "RIGHT", "VIA"],
          keep: 4, gap: 3,
          rows: [$lines[].row],
-         notes: $nomatch + $unread
+         notes: $nomatch + $skipnotes + $unread
            + (if any($lines[]; .none and .admin)
               then ["an owner or admin with no collections may still reach them through the Admin Console, as the organisation allows"]
               else [] end)
-           + [$orgs[] | .name as $n | [.collections[] | select(.name | holds($collection)) | select(.groups | length > 0) | .name]
-              | select(length > 0)
-              | "\($n): \(join(", ")) \(plural("is"; "are")) given to groups too -- bw cannot say who is in a group, so a member given one only through a group is missing from it here"]}
+           + $groupnotes}
 
     elif $view == "items" then
       [$orgs[] as $o
@@ -495,39 +662,40 @@ rendered=$(printf '%s' "$report" | jq -rs \
        | {member: $m, org: $o.name,
           rows: [$o.items[] | select(.name | holds($item))
                  | select(any(.collectionIds[]; ($cols[.] // {}) | .name | holds($collection))) as $i
-                 | [$i.collectionIds[] | $cols[.] // empty | {via: .name} + (.users[] | select(.id == $m.id))]
+                 | [$i.collectionIds[] | $cols[.] // empty | .name as $through | (.access[$m.id] // [])[] | . + {through: $through}]
                  | select(length > 0)
                  | {by: [($i.name | ascii_downcase), $i.id],
                     row: [($m | ident), $m.name // "", ($m | as_role), $o.name, $i.name, ($i.type | kind),
-                          (merged | right), (map(.via) | unique | join(", "))]}]
+                          (merged | right), (map(.through) | unique | join(", ")), vias]}]
                 | sort_by(.by) | map(.row)}] as $blocks
       | [$orgs[] as $o | [$o.collections[] | select(.name | holds($collection))]
          | {org: $o.name,
-            grouped: [.[] | select(.groups | length > 0) | .name],
             unseen: [.[] | select((.mine | not) and (.unknown | not)
-                                  and any(.users[]; ($o.byid[.id] // {}) | matches)) | .name]}] as $gaps
-      | {columns: ["MEMBER", "NAME", "ROLE", "ORGANISATION", "ITEM", "TYPE", "RIGHT", "THROUGH"],
+                                  and any(.access | keys[]; ($o.byid[.] // {}) | matches)) | .name]}] as $gaps
+      | {columns: ["MEMBER", "NAME", "ROLE", "ORGANISATION", "ITEM", "TYPE", "RIGHT", "THROUGH", "VIA"],
          keep: 4, gap: 3,
          rows: [$blocks[].rows[]],
-         notes: $nomatch + $unread
+         notes: $nomatch + $skipnotes + $unread
            + [$blocks[] | select(.rows | length == 0)
               | "\(.member | ident), \(.member | as_role), reaches nothing in \(.org)"
                 + (if $item != "" or $collection != "" then " that --item and --collection let through"
-                   else " through collections given to them" end)
+                   else " through the collections they can reach" end)
                 + (if .member.type == 0 or .member.type == 1
                    then " -- an owner or admin may still reach items through the Admin Console, as the organisation allows"
                    else "" end)]
-           + [$gaps[] | select(.grouped | length > 0)
-              | "\(.org): \(.grouped | join(", ")) \(.grouped | plural("is"; "are")) given to groups too -- bw cannot say who is in a group, so what members reach through one is missing here"]
+           + $groupnotes
            + [$gaps[] | select(.unseen | length > 0)
-              | "\(.org): you are not in \(.unseen | join(", ")), so \(.unseen | plural("its"; "their")) items are missing here -- bwu access --collections shows who is given \(.unseen | plural("it"; "them"))"]}
+              | "\(.org): you are not in \(.unseen | some_of), so \(.unseen | plural("its"; "their")) items are missing here -- bwu access --members shows who can reach \(.unseen | plural("it"; "them"))"]}
 
     else
       # The members, across every organisation, by email: a column each --
-      # by the part before the @ on a terminal, when that tells them apart.
+      # by the part before the @ on a terminal, when that tells them apart --
+      # with what they reach through groups counted in. A group whose members
+      # are not known gets a column of its own.
       ([$orgs[].members[] | select(matches)] | unique_by(ident | ascii_downcase) | sort_by(ident | ascii_downcase)) as $people
       | (if ($who | length) == 0
-         then [$orgs[].collections[] | select(.name | holds($collection)) | .groups[].id] | unique else [] end) as $groups
+         then [$orgs[] | select(.groupList == null) | .collections[] | select(.name | holds($collection)) | .groups[].id] | unique
+         else [] end) as $groups
       | ($people | map(ident | split("@")[0])) as $short
       | ($format == "table" and ($short | unique | length) == ($short | length)) as $shortened
       | {columns: (["ORGANISATION", "COLLECTION", "ITEMS"]
@@ -538,21 +706,23 @@ rendered=$(printf '%s' "$report" | jq -rs \
                 | [$o.name, $c.name, $c.count]
                   + [$people[] | ident as $l
                      | if $c.unknown then "?"
-                       else [$c.users[] | select((($o.byid[.id] // {}) | ident) == $l)]
+                       else [$c.access | to_entries[] | select((($o.byid[.key] // {}) | ident) == $l) | .value[]]
                             | if length > 0 then merged | code else "" end end]
                   + [$groups[] as $g
                      | if $c.unknown then "?"
                        else [$c.groups[] | select(.id == $g)]
                             | if length > 0 then merged | code else "" end end]],
-         notes: $nomatch + $unread
-           + ["manage = Can manage, edit = Can edit, view = Can view; * except passwords; ? could not be read"]
+         notes: $nomatch + $skipnotes + $unread
+           + ["manage = Can manage, edit = Can edit, view = Can view; * except passwords; ? could not be read; a right through a group shows in the columns of its members"]
            + (if $shortened then
                 [$people[] | . as $p
                  | "\($p | ident | split("@")[0]) = \($p | ident)\(if $p.name then " (" + $p.name + ")" else "" end): "
                    + ([$orgs[] as $o | $o.members[] | select(ident == ($p | ident)) | "\(as_role) in \($o.name)"] | join(", "))]
               else [] end)
-           + (if ($groups | length) > 0
-              then ["a group shows by the start of its id: bw can neither name a group nor say who is in it"] else [] end)}
+           + [$orgs[] | . as $o | (.groupList // [])[]
+              | "\($o.name), group \(.name): "
+                + ([.members[] | ascii_downcase | $o.byid[.] // empty | ident] | sort | if length == 0 then "nobody" else join(", ") end)]
+           + $groupnotes}
     end
 
   # Rendered. Control characters in a name -- a newline, an escape that

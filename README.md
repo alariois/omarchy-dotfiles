@@ -299,6 +299,7 @@ bwu move --from superhands --to alari --collection
 bwu access              # each collection: who is given it, with which right
 bwu access bob          # each item bob can reach, and his right on it
 bwu access --members    # everyone, A to Z, and the collections they are given
+bwu access --no-owners  # any of these without the group Owners' members
 bwu access --matrix     # collections down, members across
 bwu access -o x.csv     # any of these written out: .csv .tsv .md .json
 bwu update              # sync with the server, and cache the vaults anew
@@ -376,15 +377,17 @@ done.
 `bwu access` says who in an organisation can reach what, and with which
 right -- Can manage, Can edit, Can view, either of the last two except
 passwords, as the Admin Console has them. With no member it goes by
-collection: each one, how many of your items are in it, and every member and
-group given it. With members -- any part of an email or name, so
+collection: each one, how many of your items are in it, and every member who
+can reach it -- directly, or through a group, as the VIA column says. With members -- any part of an email or name, so
 `@contractor.io` is everyone there -- it goes by item: each one they can
 reach, their right on it, and the collections it comes through; an item in
 several adds up the way Bitwarden adds it up, so editing in any of them is
 editing. `--members` goes by member too, A to Z, but lists the collections
 each is given, with the right in each -- and says so of a member given none;
 `--items` lists every member's items. `--matrix` puts collections down the
-side and members across, a right in each cell. `--item`, `--collection` and `--org` narrow any of them.
+side and members across, a right in each cell. `--item`, `--collection` and
+`--org` narrow any of them, and `--no-owners` leaves out everyone in the group
+called Owners -- which needs the API key below -- and says who it left out.
 It prints an aligned table; `--csv`, `--tsv`, `--md` and `--json` print that
 format instead, and `-o FILE` writes the report to a file only you can read,
 the format taken from its ending. What it could not see -- below a table, or
@@ -398,12 +401,23 @@ Even so that takes a while for many collections, so what it reads is kept
 the way `bwu get`'s vaults are: encrypted to the key of this unlock, and
 deleted by a lock. The first `bwu access` after an unlock reads the server;
 the ones after it read what was kept, at once, until `--update` reads the
-server again. The
-report says when the server was read. It needs you to be an owner or admin: Bitwarden shows the
-members to them alone, so an organisation you are a plain member of is left
-out, and said so. bw cannot say who is in a group, so a group shows on the
-collections it is given, by the start of its id, and access through it is
-missing from the per-member view, which says so. Items in a collection you
+server again. The report says when the server was read. It needs you to be an
+owner or admin: Bitwarden shows the members to them alone, so an organisation
+you are a plain member of is left out, and said so.
+
+A collection given to a group is given to everyone in the group, and bw
+cannot say who that is. So `bwu access` asks the organisation's Public API --
+Teams and Enterprise plans have one, and only they have groups -- with the
+organisation's API key, kept in Bitwarden as a login: the username its
+`client_id`, `organization.<the organisation's id>`, and the password its
+`client_secret`, both from Admin Console > Settings > Organization info > API
+key, which only an owner can see. Any name, any folder; `bwu access` finds it
+by the username. The secret goes to curl on its stdin and the token in a
+header read from a pipe, so neither shows in `ps`. Without the key, a group
+shows on the collections it is given, by the start of its id, and a note says
+that access through it is missing, and how to add the key.
+
+Items in a collection you
 are not in are not yours to list, so that collection shows who is given it,
 but not what is in it. Whether owners and admins can reach every collection
 through the Admin Console is a setting of the organisation's that bw does not

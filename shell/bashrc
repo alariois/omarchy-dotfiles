@@ -279,7 +279,7 @@ __bwu_complete() {
       put)  word='-a --account -f --file --update --help' ;;
       add)  word='-a --account -f --file --force --update --help' ;;
       move) word='--to --from --collection -y --yes --update --help' ;;
-      access) word='-a --account --org --collection --item --members --matrix --items --collections --csv --tsv --md --json -o --output --force --update --jobs --help' ;;
+      access) word='-a --account --org --collection --item --no-owners --members --matrix --items --collections --csv --tsv --md --json -o --output --force --update --jobs --help' ;;
       *)    return ;;
     esac
     mapfile -t COMPREPLY < <(compgen -W "$word" -- "$cur")
