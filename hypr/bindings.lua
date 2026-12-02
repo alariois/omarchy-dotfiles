@@ -539,6 +539,19 @@ o.window("^(word-peek)$", {
   opacity = "1.0 1.0",
 })
 
+-- Tagged a terminal, which it is, so SUPER + C copies the selection there.
+-- Omarchy's universal copy sends Ctrl+Shift+C to windows tagged "terminal"
+-- and Ctrl+C to the rest, and its terminal tag goes by window class
+-- (default/hypr/apps/terminals.lua) -- which word-peek's private app-id does
+-- not match. Untagged, the window got Ctrl+C, which less takes as interrupt
+-- and, with --quit-on-intr, closed the page instead of copying from it.
+--
+-- A rule of its own because a rule carries one tag, and the one above is
+-- busy taking default-opacity off. The tag also opts the window into
+-- Omarchy's terminal transparency, but that rule comes from Omarchy's
+-- defaults, which load before this file, so the opacity above still wins.
+o.window("^(word-peek)$", { tag = "+terminal" })
+
 -- A bare command, like paste-here's: word-peek puts up the popup first and
 -- opens the terminal itself, with its own `setsid uwsm-app --`, only once
 -- there is a word -- so Escape in the popup leaves no window behind.

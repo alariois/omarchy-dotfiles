@@ -123,7 +123,34 @@ printf '\n  Looking up “%s” (%s)…\n\n' "$shown" "$name"
 # mail: a 0700 tmpfs that goes away with the session. Not exec'd into less,
 # so the trap is still there to run when the window is closed.
 dir=$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" word-peek.XXXXXXXX) || exit 1
-trap 'rm -rf "$dir"' EXIT
+
+# Keep what was copied out of this window once the window is gone. On
+# Wayland the clipboard is served by the program that copied, not stored by
+# the compositor, so text copied here with SUPER + C belongs to this window's
+# terminal -- and nothing on this machine (no wl-clip-persist, no cliphist)
+# takes it over when that terminal exits. Copy, press q, paste elsewhere:
+# "Nothing is copied". An ordinary terminal stays open, which is why SUPER + C
+# looked fine everywhere but here.
+#
+# So on the way out, text the clipboard gained while this window was open is
+# handed to wl-copy, detached with setsid so it outlives the terminal, and
+# serves it from then on. Compared with what was there at the start, so a
+# clipboard some other app owns is left alone -- re-copying it would flatten
+# a browser's rich copy to plain text. timeout guards each read: the owner
+# answering is a program, and this runs while the terminal is closing.
+clip_text() { timeout 1 wl-paste --no-newline --type text 2>/dev/null; }
+# Both sides hashed from the same $(...), which drops trailing newlines, so
+# an unchanged clipboard always compares equal.
+clip_hash() { printf '%s' "$1" | sha256sum; }
+clip_start=$(clip_hash "$(clip_text)")
+keep_clipboard() {
+  local now
+  now=$(clip_text) || return
+  [[ -n $now && $(clip_hash "$now") != "$clip_start" ]] || return
+  setsid -f wl-copy -- "$now" >/dev/null 2>&1
+}
+
+trap 'keep_clipboard; rm -rf "$dir"' EXIT
 # Closing the window (SUPER + W) hangs up on this shell, and a hangup that
 # is not trapped kills it without running the EXIT trap -- a test run left
 # its directory behind exactly that way. Turning the signals into an exit
