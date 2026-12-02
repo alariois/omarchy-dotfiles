@@ -6,6 +6,9 @@
 #   word-peek --et              # the same for an Estonian word
 #   word-peek --en malicious    # look this one up, without asking
 #
+# In the window: q closes it, and p says the page's English word -- the word
+# itself for --en, its translation for --et.
+#
 # Bound to SUPER + ALT + D (--en) and SUPER + ALT + SHIFT + D (--et) in
 # hypr/bindings.lua. With no word given it asks for one in Omarchy's own text
 # popup -- the one SUPER + SHIFT + I names its file in -- and Enter starts the
@@ -39,10 +42,11 @@ usage() {
   exit "${1:-0}"
 }
 
-lang= words=()
+lang= words=() say=0
 while (($#)); do
   case $1 in
     --en|--et) lang=${1#--} ;;
+    --say)     say=1 ;;
     -h|--help) usage 0 ;;
     --)        shift; words+=("$@"); break ;;   # so "-ism" can be looked up
     -*)        die "unknown argument: $1  (try --help)" ;;
@@ -50,6 +54,40 @@ while (($#)); do
   esac
   shift
 done
+
+# Each lookup window keeps its files in a directory named for its terminal:
+# the lookup inside the window and the p key's player are both children of
+# that terminal, so $PPID is the one thing they share without being told.
+# XDG_RUNTIME_DIR is the user's own 0700 tmpfs, so a predictable name there
+# is safe.
+dir=${XDG_RUNTIME_DIR:-/tmp}/word-peek.$PPID
+
+# --say: what the window's p key runs -- foot runs it, bound in the launch
+# below -- to say the page's English word. foot pipes the screen's text into
+# it; that is drained and ignored, since the word is in the meta file word
+# wrote, not necessarily anywhere on screen once the page is scrolled.
+#
+# The candidates are tried in word's order -- Oxford's recording of the
+# word, then speech synthesis, which also says phrases -- and mpv moves on
+# from one that is not there in a fraction of a second. --no-config so an mpv.conf set up for
+# watching video cannot open a window for a sound.
+if ((say)); then
+  cat >/dev/null &
+  meta=$dir/meta.json
+  if [[ ! -s $meta ]]; then
+    notify-send --app-name="Word lookup" "Nothing to say yet" \
+      "The lookup has not finished." 2>/dev/null
+    exit 0
+  fi
+  mapfile -t urls < <(jq -r '.en_audio[]?' "$meta")
+  for url in "${urls[@]}"; do
+    mpv --no-config --no-video --really-quiet --no-terminal "$url" && exit 0
+  done
+  notify-send --app-name="Word lookup" "Could not play the pronunciation" \
+    "$(jq -r '.en // "No English word on this page."' "$meta")" 2>/dev/null
+  exit 0
+fi
+
 [[ -n $lang ]] || die "say which language the word is in: --en or --et"
 
 case $lang in
@@ -62,9 +100,24 @@ esac
 # so Escape leaves nothing behind to close. The word travels as an argument,
 # after --, so whatever was typed reaches word as one plain string with
 # nothing in between to interpret it.
+#
+# foot directly rather than xdg-terminal-exec, which can pass nothing but an
+# app-id and a title, because the p key is bound in this terminal alone. A
+# key the pager handled would have to go through less's "!" command, and less
+# leaves the page for the shell, echoes the command and waits for "press
+# RETURN" every time. foot's pipe-visible binding runs the player in the
+# background and the page never notices. p is otherwise less's "go to a
+# percentage", which a one-page lookup has no use for -- though it does mean
+# a search typed after / cannot contain a p. WORD_PEEK_SAY tells the run
+# inside the window to say so in the pager's prompt. Without foot the window
+# opens as before, with no p key.
 if ((${#words[@]} == 0)); then
   text=$(omarchy-menu-input "$prompt" --width 440) || exit 0
   [[ -n ${text//[[:space:]]/} ]] || exit 0
+  if command -v foot >/dev/null; then
+    exec setsid uwsm-app -- env WORD_PEEK_SAY=1 foot --app-id=word-peek --title="$title" \
+      -o "key-bindings.pipe-visible=[$0 --say] p" "$0" "--$lang" -- "$text"
+  fi
   exec setsid uwsm-app -- xdg-terminal-exec --app-id=word-peek --title="$title" \
     -e "$0" "--$lang" -- "$text"
 fi
@@ -119,10 +172,11 @@ clear
 shown=$(printf '%s' "$text" | tr -s '[:space:]' ' ' | cut -c1-60)
 printf '\n  Looking up “%s” (%s)…\n\n' "$shown" "$name"
 
-# Under XDG_RUNTIME_DIR and removed on the way out, as msg-peek does with
-# mail: a 0700 tmpfs that goes away with the session. Not exec'd into less,
-# so the trap is still there to run when the window is closed.
-dir=$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" word-peek.XXXXXXXX) || exit 1
+# $dir, named above, removed on the way out as msg-peek does with mail. One
+# left behind by a terminal that died with this pid is cleared first. Not
+# exec'd into less, so the trap is still there to run when the window closes.
+rm -rf "$dir"
+mkdir -m 700 "$dir" || exit 1
 
 # Keep what was copied out of this window once the window is gone. On
 # Wayland the clipboard is served by the program that copied, not stored by
@@ -165,7 +219,11 @@ trap 'exit 143' TERM
 cols=$(stty size </dev/tty 2>/dev/null | cut -d' ' -f2)
 [[ $cols =~ ^[0-9]+$ ]] || cols=80
 page=$dir/page
-word "--$lang" --format terminal --width $((cols - 2)) -- "$text" >"$page"
+# --choose: an Estonian word with several meanings asks, in this window,
+# which one is meant -- laager is a camp, a bearing and a beer -- so the
+# English side explains the right one. Enter keeps them all.
+word "--$lang" --choose --format terminal --width $((cols - 2)) --meta "$dir/meta.json" \
+  -- "$text" >"$page"
 status=$?
 if [[ ! -s $page ]]; then
   fail "The lookup failed (word exited with $status). The lines above say why."
@@ -193,5 +251,7 @@ fi
 # paints from the top whatever this TERM's alternate screen does, -~ blanks
 # the tildes past the end, and --quit-on-intr lets Ctrl-C close it as well as
 # q. No -S: word has already wrapped every line to the window.
+hint='  q to close '
+[[ ${WORD_PEEK_SAY:-} == 1 ]] && hint='  q to close · p to hear it in English '
 clear
-less -R -c -~ --quit-on-intr -Ps'  q to close ' "$page"
+less -R -c -~ --quit-on-intr -Ps"$hint" "$page"

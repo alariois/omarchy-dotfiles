@@ -55,7 +55,9 @@ import re
 import shutil
 import subprocess
 import sys
+import termios
 import threading
+import tty as termtty
 import time
 import unicodedata
 import urllib.error
@@ -268,10 +270,33 @@ def wiktionary(word):
             "url": url or f"https://en.wiktionary.org/wiki/{q(word)}"}
 
 
+def english_audio(word):
+    """Where an English word can be heard, best first.
+
+    Oxford's recording, which is what the speaker button in Google's
+    dictionary box plays: a person saying the word, in US English. They exist
+    for single words only, and a missing one is a plain 404, so a player can
+    just move on. Then Google Translate's speech synthesis, which says
+    anything, phrases included, in a voice that is clearly a machine's.
+
+    Not Wiktionary's recordings, though dictionaryapi.dev lists them: its
+    links to them answer 403, and the files behind them on Wikimedia Commons
+    would cost a lookup of their own for the few words Oxford has not
+    recorded.
+    """
+    urls = []
+    if " " not in word:
+        urls.append("https://ssl.gstatic.com/dictionary/static/sounds/oxford/"
+                    f"{q(word.lower())}--_us_1.mp3")
+    urls.append("https://translate.google.com/translate_tts?" + urllib.parse.urlencode(
+        {"ie": "UTF-8", "client": "tw-ob", "tl": "en", "q": word}))
+    return urls
+
+
 SONAVEEB = "https://sonaveeb.ee"
 
 
-def sonaveeb(word):
+def sonaveeb(word, homonym=None):
     """One Sõnaveeb search: the word's entry, or what Sõnaveeb offers instead.
 
     Not found comes in two kinds, and they mean different things. "ei leitud,
@@ -280,8 +305,13 @@ def sonaveeb(word):
     lookalikes, the first of which is not reliably the one meant: for korvits
     it puts kurvits ahead of kõrvits. Those are returned as suggestions for
     the caller to weigh against Google and ÕS.
+
+    A page holds one homonym, the first unless `homonym` names another: tee 1
+    is a road, tee 2 tea, tee 3 the letter.
     """
     url = f"{SONAVEEB}/search/unif/dlall/dsall/{q(word)}"
+    if homonym:
+        url += f"/{q(str(homonym))}/est"
     root = parse_html(http(url))
     main = root.find("main") or root
     title = main.find("h1", "search__lex-title")
@@ -353,7 +383,37 @@ def sonaveeb(word):
 
     return {"found": True, "url": url, "headword": title.text(),
             "pos": pos.text() if pos else "", "dataset": dataset.text() if dataset else "",
-            "meanings": meanings, "homonyms": homonyms}
+            "meanings": meanings, "homonyms": homonyms,
+            "nr": next((h["nr"] for h in homonyms if h["selected"]), None)}
+
+
+def sense_english(word, glosses):
+    """The English word for each sense of an Estonian word, in one request.
+
+    Google's dictionary for laager offers "bearing, camp, encampment,
+    camping" with no say in which goes with which meaning. Translated with a
+    meaning's definition beside it -- "laager: võlli vm pöörlevat detaili
+    toetav masinaosa" -- it settles on one: "bearing: a machine part
+    supporting a shaft or other rotating part". The word before the colon is
+    that sense's English, and the rest is EKI's definition in English, for
+    free.
+
+    One line per sense and one request for them all, since the endpoint is
+    unofficial and asking it twenty times per lookup is how it starts saying
+    no. The lines come back in order; if they ever stop lining up, nothing is
+    returned rather than hints pinned to the wrong senses. A hint, not gospel:
+    "tee: t, T eesti tähestiku täht" comes back as "make".
+    """
+    lines = [f"{word}: {re.sub(r'\s+', ' ', g)}" for g in glosses]
+    out = google("\n".join(lines), "et", "en")["translation"].split("\n")
+    if len(out) != len(lines):
+        raise SourceError("the translated meanings did not line up")
+    hints = []
+    for line in out:
+        head, colon, rest = line.partition(":")
+        hints.append({"word": head.strip(), "gloss": rest.strip()} if colon
+                     else {"word": None, "gloss": line.strip()})
+    return hints
 
 
 def labelled(a):
@@ -497,8 +557,9 @@ class Progress:
 
 
 class Lookup:
-    def __init__(self, query, lang, progress):
+    def __init__(self, query, lang, progress, choose=False, sense=None, homonym=None):
         self.query, self.lang, self.progress = query, lang, progress
+        self.choose, self.sense, self.homonym = choose, sense, homonym
         self.pool = ThreadPoolExecutor(max_workers=6)
         self.errors = []
         self.sources = {}
@@ -561,6 +622,7 @@ def english_side(lk, word, g=None):
 
     return {
         "word": word,
+        "audio": english_audio(word),
         "ipa": (wk or {}).get("ipa") or (f"/{g['translit']}/" if g and g["translit"] else None),
         "google": [d for d in (g or {}).get("definitions", []) if d["senses"]],
         "wiktionary": (wk or {}).get("senses", []),
@@ -739,8 +801,21 @@ def lookup_estonian(lk):
     if not (has_estonian_meaning(et) or (g and g["dict"])):
         return unknown(lk, word, alternatives)
 
+    # Which meaning, if the word has several. Chosen, its English goes first;
+    # otherwise the page keeps every meaning, as before.
+    sense = settle_sense(lk, et)
+    sense_hint = None
+    if sense is not None:
+        meaning = et["sonaveeb"]["meanings"][sense]
+        sense_hint = meaning.get("hint")
+        counterparts = list(meaning["english"])
+        if sense_hint and sense_hint["word"]:
+            counterparts.append(sense_hint["word"])
+    else:
+        counterparts = []
+
     # English counterparts: EKI's own first, then Google's.
-    counterparts = sonaveeb_english(et)
+    counterparts += sonaveeb_english(et)
     if g and g["translation"] and not same(g["translation"], word):
         counterparts.append(g["translation"])
     counterparts += [t["word"] for d in (g or {}).get("dict", []) for t in d["terms"]]
@@ -760,6 +835,8 @@ def lookup_estonian(lk):
             break
 
     translations = []
+    if sense_hint and sense_hint["word"]:
+        translations.append(("et → en", f"Google, for meaning {sense + 1}", [sense_hint["word"]]))
     if sonaveeb_english(et):
         translations.append(("et → en", "Sõnaveeb", sonaveeb_english(et)))
     if g and g["translation"] and not same(g["translation"], word):
@@ -774,7 +851,140 @@ def lookup_estonian(lk):
     if g:
         lk.source("Google Translate", g["url"])
 
-    return finish(lk, word, correction, alternatives, en, et, translations, known=True)
+    res = finish(lk, word, correction, alternatives, en, et, translations, known=True)
+    # The English section explains its word in every sense Oxford knows;
+    # this says which one the chosen meaning is, when that is the word shown.
+    res["sense"] = sense
+    res["sense_gloss"] = (sense_hint["gloss"] if sense_hint and en
+                          and same(en["word"], sense_hint["word"]) else None)
+    return res
+
+
+# ------------------------------------------------------------------ meanings --
+
+def settle_sense(lk, et):
+    """Which of an Estonian word's meanings the page is about, if one.
+
+    Every meaning gets its English first (sense_english), for the page and
+    for the choosing. Then --homonym and --sense pick outright, or --choose
+    asks; with none of them, or Enter at the question, the page keeps every
+    meaning. Returns the chosen meaning's index in et["sonaveeb"], which a
+    homonym chosen here has already replaced.
+    """
+    sv = et["sonaveeb"]
+    if not sv:
+        return None
+    if lk.homonym and str(lk.homonym) != str(sv.get("nr")):
+        switch_homonym(lk, et, lk.homonym)
+        sv = et["sonaveeb"]
+    others = other_homonyms(sv)
+    annotate_senses(lk, et["word"], sv, others)
+    if lk.sense:
+        return lk.sense - 1 if 1 <= lk.sense <= len(sv["meanings"]) else None
+    if not lk.choose or len(sv["meanings"]) + len(others) < 2:
+        return None
+    pick = choose_sense(et["word"], sv, others)
+    if pick is None:
+        return None
+    kind, n = pick
+    if kind == "meaning":
+        return n
+    switch_homonym(lk, et, n)
+    annotate_senses(lk, et["word"], et["sonaveeb"], other_homonyms(et["sonaveeb"]))
+    return None
+
+
+def other_homonyms(sv):
+    # A homonym with no gloss is a prefix or abbreviation entry ("tee-").
+    return [h for h in sv["homonyms"] if not h["selected"] and h["gloss"]]
+
+
+def switch_homonym(lk, et, nr):
+    sv = lk.call(f"Sõnaveeb ({et['word']} {nr})", sonaveeb, et["word"], nr)
+    if sv and sv["found"]:
+        et["sonaveeb"] = sv
+        lk.sources["Sõnaveeb"] = sv["url"]
+
+
+MAX_SENSES = 15   # past this, the request gets long and the list longer
+
+
+def annotate_senses(lk, word, sv, others):
+    """Put each meaning's and other homonym's English on it, as "hint"."""
+    items = (sv["meanings"] + others)[:MAX_SENSES]
+    if len(items) < 2:
+        return
+    glosses = ["; ".join(x["definitions"]) if "definitions" in x else x["gloss"]
+               for x in items]
+    # A tuple, since Lookup.call keys its cache on the arguments.
+    hints = lk.call(f"Google (meanings of {word})", sense_english, word, tuple(glosses))
+    for item, hint in zip(items, hints or []):
+        item["hint"] = hint
+
+
+def choose_sense(word, sv, others):
+    """Ask, on the terminal, which meaning is meant.
+
+    On /dev/tty rather than stdout, which word-peek sends to a file, so the
+    question reaches the window either way. Up to nine choices take one
+    keypress; more need the number and Enter. Enter alone, Escape or anything
+    else is "all of them" -- the page as it was before there was a question.
+    """
+    # The raw descriptor: Python's text-mode "r+" wants a seekable file and
+    # refuses a terminal, which in testing skipped the question silently.
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return None
+    rows = [("meaning", i, m.get("hint"), "; ".join(m["definitions"]))
+            for i, m in enumerate(sv["meanings"])]
+    rows += [("homonym", h["nr"], h.get("hint"), f"({word} {h['nr']}) {h['gloss']}")
+             for h in others]
+    try:
+        try:
+            width = os.get_terminal_size(fd).columns
+        except OSError:
+            width = 80
+        eng = max((len((r[2] or {}).get("word") or "") for r in rows), default=0)
+        eng = min(eng, 22)
+        out = ["", f"  {BOLD}{word}{RESET} has {len(rows)} meanings. Which one?", ""]
+        for n, (_, _, hint, text) in enumerate(rows, 1):
+            english = ((hint or {}).get("word") or "")[:eng]
+            line = f"  {BULLET}{n:>2}{RESET}  {english:<{eng}}  "
+            room = max(10, width - len(strip_ansi(line)) - 1)
+            text = text if len(text) <= room else text[:room - 1] + "…"
+            out.append(line + DIM + text + RESET)
+        keys = f"1–{len(rows)}" if len(rows) <= 9 else "a number and Enter"
+        out += ["", f"  {keys} to choose · Enter for all of them", ""]
+        os.write(fd, "\n".join(out).encode())
+        answer = read_choice(fd, single=len(rows) <= 9)
+        os.write(fd, b"\n")
+    finally:
+        os.close(fd)
+    if answer.isdigit() and 1 <= int(answer) <= len(rows):
+        kind, key, _, _ = rows[int(answer) - 1]
+        return kind, key
+    return None
+
+
+def read_choice(fd, single):
+    if not single:
+        # The terminal's own line editing, echo and backspace included.
+        line = b""
+        while not line.endswith(b"\n"):
+            chunk = os.read(fd, 64)
+            if not chunk:
+                break
+            line += chunk
+        return line.decode("utf-8", "replace").strip()
+    old = termios.tcgetattr(fd)
+    try:
+        termtty.setcbreak(fd)
+        # Up to eight bytes, so an arrow key's whole escape sequence is read
+        # here as one non-answer instead of leaking into the pager after.
+        return os.read(fd, 8).decode("utf-8", "replace")[:1]
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
 def pick_correction(query, candidates, suggestions):
@@ -914,7 +1124,8 @@ def render(res):
         out += [f"**No web source recognised “{res['query']}”.**"
                 + (" What follows is Claude's answer." if res["claude"] else ""), ""]
 
-    sections = [english_section(en), estonian_section(et)]
+    sections = [english_section(en, res.get("sense_gloss")),
+                estonian_section(et, res.get("sense"))]
     if res["lang"] == "et":
         sections.reverse()
     for section in sections:
@@ -951,11 +1162,17 @@ def render(res):
     return "\n".join(out).rstrip() + "\n"
 
 
-def english_section(en):
+def english_section(en, sense_gloss=None):
     if not en:
         return []
     head = f"## English: {en['word']}" + (f"  {en['ipa']}" if en["ipa"] else "")
     out = [head, ""]
+    # The dictionaries below explain the English word in all its senses --
+    # "bearing" is a posture and a direction before it is a machine part --
+    # so the one the Estonian meaning chose goes first.
+    if sense_gloss:
+        out += ["*In this sense -- EKI's definition, translated by Google*", "",
+                f"> {sense_gloss}", ""]
     if en["google"]:
         out += ["*Oxford Languages, via Google*", ""]
         for d in en["google"]:
@@ -980,15 +1197,28 @@ def english_section(en):
     return out
 
 
-def estonian_section(et):
+def sense_english_label(x):
+    """A meaning's English: EKI's own when it has some, else Google's guess
+    from the definition, said to be that."""
+    if x.get("english"):
+        return clip(x["english"])
+    hint = (x.get("hint") or {}).get("word")
+    return f"{hint} (Google, from the definition)" if hint else None
+
+
+def estonian_section(et, sense=None):
     if not et:
         return []
     out = [f"## Eesti: {et['word']}", ""]
     sv = et["sonaveeb"]
     if sv:
-        meta = " · ".join(x for x in (sv["dataset"], sv["pos"]) if x)
+        meanings = sv["meanings"]
+        chosen = f"meaning {sense + 1} of {len(meanings)}" if sense is not None else ""
+        meta = " · ".join(x for x in (sv["dataset"], sv["pos"], chosen) if x)
         out += [f"*Sõnaveeb{' · ' + meta if meta else ''}*", ""]
-        for i, m in enumerate(sv["meanings"], 1):
+        for i, m in enumerate(meanings, 1):
+            if sense is not None and i - 1 != sense:
+                continue
             out.append(f"{i}. {'; '.join(m['definitions']) or '(ilma seletuseta)'}")
             if m["synonyms"]:
                 out.append(f"   - Sünonüümid: {clip(m['synonyms'])}")
@@ -996,16 +1226,26 @@ def estonian_section(et):
                 out.append(f"   - Sarnase tähendusega: {clip(m['near'])}")
             for label, words in m["related"].items():
                 out.append(f"   - {label}: {clip(words)}")
-            if m["english"]:
-                out.append(f"   - English: {clip(m['english'])}")
+            if sense_english_label(m):
+                out.append(f"   - English: {sense_english_label(m)}")
             for ex in m["examples"][:3]:
                 out.append(f"   - *{ex}*")
-        # A homonym without a gloss is a prefix or an abbreviation entry
-        # ("tee-"), which says nothing on one line.
-        others = [h for h in sv["homonyms"] if not h["selected"] and h["gloss"]]
+        # With one meaning chosen, the rest stay a line each: the choice was a
+        # guess about what was meant, and a wrong one is cheaper to notice.
+        if sense is not None and len(meanings) > 1:
+            out += ["", "Teised tähendused:"]
+            for i, m in enumerate(meanings, 1):
+                if i - 1 != sense:
+                    english = sense_english_label(m)
+                    out.append(f"{i}. {'; '.join(m['definitions'])}"
+                               + (f" -- {english}" if english else ""))
+        others = other_homonyms(sv)
         if others:
             out += ["", "Teised samakujulised sõnad (homonüümid):"]
-            out += [f"- {et['word']} {h['nr']}: {h['gloss']}" for h in others]
+            for h in others:
+                hint = (h.get("hint") or {}).get("word")
+                out.append(f"- {et['word']} {h['nr']}: {h['gloss']}"
+                           + (f" -- {hint}" if hint else ""))
         out.append("")
     elif et["ekss"]:
         out += ["*EKSS 2009, via the EKI archive*", ""]
@@ -1110,6 +1350,28 @@ def strip_ansi(s):
     return re.sub(r"\033\[[0-9;]*m", "", s)
 
 
+def write_meta(path, res):
+    """The English word the page is about, and where to hear it.
+
+    The English side's word when there is one -- for an Estonian lookup that
+    is its translation, so the key says "pumpkin" on the page for kõrvits.
+    Failing that, an English word no dictionary knew is still something the
+    speech synthesis can say. Written to a temporary name and renamed, so a
+    key pressed mid-write reads the old file or the new, never half of one.
+    """
+    en = res["en"]
+    if en:
+        meta = {"en": en["word"], "en_audio": en["audio"]}
+    elif res["lang"] == "en":
+        meta = {"en": res["word"], "en_audio": english_audio(res["word"])[-1:]}
+    else:
+        meta = {"en": None, "en_audio": []}
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
 # --------------------------------------------------------------------- main --
 
 def main():
@@ -1130,21 +1392,35 @@ def main():
                     help="the same as --format json")
     ap.add_argument("--width", type=int,
                     help="columns to wrap the terminal rendering at (default: the terminal's)")
+    ap.add_argument("--meta", metavar="FILE",
+                    help="also write the English word and where to hear it to FILE, as "
+                         "JSON -- for word-peek's pronunciation key")
     claude_mode = ap.add_mutually_exclusive_group()
     claude_mode.add_argument("--no-claude", action="store_true",
                              help="never ask Claude, even when the web falls short")
     claude_mode.add_argument("--claude", action="store_true",
                              help="ask Claude as well, even when the web had everything")
+    ap.add_argument("--choose", action="store_true",
+                    help="for an Estonian word with several meanings, ask on the "
+                         "terminal which one is meant (Enter: all of them)")
+    ap.add_argument("--sense", type=int, metavar="N",
+                    help="for an Estonian word, explain its meaning N only")
+    ap.add_argument("--homonym", type=int, metavar="N",
+                    help="for an Estonian word, its homonym N (tee 2 is tea)")
     ap.add_argument("-q", "--quiet", action="store_true", help="no progress lines on stderr")
     args = ap.parse_args()
 
     lang = args.lang or "en"
     query = clean_query(" ".join(args.word))
-    lk = Lookup(query, lang, Progress(args.quiet))
+    lk = Lookup(query, lang, Progress(args.quiet),
+                choose=args.choose, sense=args.sense, homonym=args.homonym)
     res = lookup_english(lk) if lang == "en" else lookup_estonian(lk)
     if not args.no_claude:
         ask_claude(res, lk, args.claude)
     lk.pool.shutdown(wait=False)
+
+    if args.meta:
+        write_meta(args.meta, res)
 
     fmt = args.format or ("terminal" if sys.stdout.isatty() else "markdown")
     if fmt == "json":
