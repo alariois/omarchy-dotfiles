@@ -204,6 +204,21 @@ LINKS=(
   # would flash a window and close it.
   "$HOME/.local/bin/leave-peek|bin/leave-peek"
 
+  # Spelling and meaning of a word, in English and Estonian whichever
+  # language it is in. word does the lookup and renders the page itself, in
+  # the theme's terminal colours; word-peek, bound to SUPER+ALT+D (English)
+  # and SUPER+ALT+SHIFT+D (Estonian), asks for the word in Omarchy's text
+  # popup and shows the page in a scratchpad window, in less.
+  #
+  # No PACKAGES entry: stdlib Python like leave, and word-peek needs only
+  # omarchy-menu-input, jq, notify-send and less, which Omarchy ships. No secrets
+  # either -- every source it reads (Google's Translate-extension endpoint,
+  # dictionaryapi.dev, Sõnaveeb, arhiiv.eki.ee, TartuNLP, Datamuse) is open.
+  # The Claude fallback uses the claude CLI's own login, so on a machine
+  # without one the page simply has no Claude section.
+  "$HOME/.local/bin/word|bin/word"
+  "$HOME/.local/bin/word-peek|bin/word-peek"
+
   # The workspace indicators in the bar, with the focused monitor's marker in
   # the theme accent. A clone of Omarchy's omarchy.workspaces, which is how the
   # shell wants built-in widgets customised -- the packaged copy under

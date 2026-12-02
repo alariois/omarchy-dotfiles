@@ -495,3 +495,52 @@ o.bind("SUPER + J", "Toggle window split", function()
     hl.dispatch(hl.dsp.layout("togglesplit"))
   end
 end)
+
+-- SUPER + ALT + D: is this English word spelled right, and what does it
+-- mean? SUPER + ALT + SHIFT + D: the same for an Estonian word.
+--
+-- Press the key, type the word into Omarchy's text popup (or paste it), and
+-- Enter. bin/word-peek asks, opens a window, and bin/word does
+-- the lookup: the spelling first (mallicious -> malicious, korvits ->
+-- kõrvits), then the word explained in both languages whichever one it is in
+-- -- its counterpart in the other language and what each means -- from
+-- Google's dictionary data, Wiktionary, Sõnaveeb and the EKI archive. A gap
+-- the web leaves goes to Claude, under a heading that says it is Claude's.
+-- The page is shown rendered, in the pager, as SUPER + ALT + L's table is.
+--
+-- Two keys rather than guessing the language: tee, need and kole are words
+-- in both and mean different things in each, so only the person asking
+-- knows which one they mean.
+--
+-- The window goes to the scratchpad, not the current workspace. A lookup is
+-- a second when the web has the word and closer to ten when Claude is asked,
+-- so SUPER + S puts it away to wait; word-peek raises a notification when the
+-- page is ready and the window is not in front, and its button brings the
+-- window back. "silent", yet the keypress still shows the scratchpad:
+-- word-peek brings it up itself, then focuses its window. Left to the rule,
+-- the scratchpad did not reliably come up, and a rule that sometimes shows it
+-- races a script that shows it -- see show_self in bin/word-peek.
+--
+-- D for dictionary, on the same SUPER + ALT row as L and M, the other keys
+-- that answer something without leaving what you are doing. No unbind: D
+-- carries SUPER + SHIFT ("Docker"), SUPER + CTRL ("Display"), SUPER + CTRL +
+-- ALT ("Calendar") and SHIFT + ALT ("Download Video from Web App") in stock
+-- Omarchy, but neither of these, and nothing reaches D (code 40) through a
+-- keycode-spelled bind.
+--
+-- Sized like msg-peek's window and opaque for the same reason: it is for
+-- reading. 760 tall fits the laptop panel's 960 logical pixels with the bar.
+o.window("^(word-peek)$", {
+  workspace = "special:scratchpad silent",
+  float = true,
+  center = true,
+  size = { 960, 760 },
+  tag = "-default-opacity",
+  opacity = "1.0 1.0",
+})
+
+-- A bare command, like paste-here's: word-peek puts up the popup first and
+-- opens the terminal itself, with its own `setsid uwsm-app --`, only once
+-- there is a word -- so Escape in the popup leaves no window behind.
+o.bind("SUPER + ALT + D", "Look up English word", "word-peek --en")
+o.bind("SUPER + ALT + SHIFT + D", "Look up Estonian word", "word-peek --et")

@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+#
+# word-peek -- ask for a word, then look it up in a floating window.
+#
+#   word-peek --en              # ask for an English word, then look it up
+#   word-peek --et              # the same for an Estonian word
+#   word-peek --en malicious    # look this one up, without asking
+#
+# Bound to SUPER + ALT + D (--en) and SUPER + ALT + SHIFT + D (--et) in
+# hypr/bindings.lua. With no word given it asks for one in Omarchy's own text
+# popup -- the one SUPER + SHIFT + I names its file in -- and Enter starts the
+# lookup; Escape, or Enter on an empty field, is never mind. Then it opens a
+# terminal with --app-id=word-peek, which the window rule there floats on the
+# scratchpad, and runs itself in it with the word.
+#
+# A popup to type into rather than the clipboard: what is to be looked up is
+# often not what was copied last, and a word that is on the clipboard is one
+# Ctrl+V away in the popup anyway.
+#
+# The lookup itself is `word`, which renders the page; in the window this
+# shows progress while the sources answer, then the page in the pager, as
+# leave-peek shows its table. q closes it.
+#
+# The scratchpad is the point. A lookup takes about a second when the web
+# has the word, and closer to ten when Claude has to fill a gap -- so the
+# window can be put away with SUPER + S while it works. Whether or not it has
+# been put away, the page waits there, and if the window is not in front when
+# the page is ready a notification says so; clicking it brings the window
+# back.
+
+set -uo pipefail
+
+die() { echo "word-peek: $*" >&2; exit 1; }
+
+# Help is the header block above, as in msg-peek: one copy, read by both the
+# reader of the source and the reader of --help.
+usage() {
+  awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
+  exit "${1:-0}"
+}
+
+lang= words=()
+while (($#)); do
+  case $1 in
+    --en|--et) lang=${1#--} ;;
+    -h|--help) usage 0 ;;
+    --)        shift; words+=("$@"); break ;;   # so "-ism" can be looked up
+    -*)        die "unknown argument: $1  (try --help)" ;;
+    *)         words+=("$1") ;;
+  esac
+  shift
+done
+[[ -n $lang ]] || die "say which language the word is in: --en or --et"
+
+case $lang in
+  en) name=English prompt="English word" title=Word ;;
+  et) name=Estonian prompt="Eesti sõna" title=Sõna ;;
+esac
+
+# No word: ask, then open the window and hand the word to a second run of
+# this script inside it. The asking happens here, before any window exists,
+# so Escape leaves nothing behind to close. The word travels as an argument,
+# after --, so whatever was typed reaches word as one plain string with
+# nothing in between to interpret it.
+if ((${#words[@]} == 0)); then
+  text=$(omarchy-menu-input "$prompt" --width 440) || exit 0
+  [[ -n ${text//[[:space:]]/} ]] || exit 0
+  exec setsid uwsm-app -- xdg-terminal-exec --app-id=word-peek --title="$title" \
+    -e "$0" "--$lang" -- "$text"
+fi
+
+# The message stays on screen until a key is pressed: in a window that closes
+# with the process, an error that is printed and exited on is never read.
+fail() {
+  printf '\n  %s\n\n  Press any key to close.' "$*"
+  read -rsn1
+  exit 1
+}
+
+# This window's own address, found by the terminal's pid -- this script's
+# parent -- rather than by asking which window is active, which may already be
+# another one. Waited for, up to a second: the terminal can start this script
+# before Hyprland has mapped its window, and then there is none to find yet.
+# Not found means no focusing at all, since guessing could focus the wrong
+# window; the lookup itself does not need it.
+self=
+for _ in {1..20}; do
+  self=$(hyprctl clients -j 2>/dev/null |
+    jq -r --argjson pid "$PPID" 'map(select(.pid == $pid and .class == "word-peek")) | .[0].address // empty')
+  [[ -n $self ]] && break
+  sleep 0.05
+done
+
+# Bring the scratchpad up on the monitor in front, and this window to the
+# keyboard there -- the keys pressed next (j, k, q) belong here. The window
+# rule places the window silently and leaves the showing to this, because a
+# rule that shows the scratchpad itself did not do so reliably, and would race
+# the check below: seen hidden, shown by the rule, then toggled away again.
+#
+# toggle_special is the only dispatcher there is, so it runs only when the
+# focused monitor is not showing the scratchpad already. Also what the
+# notification's Show button runs, after the scratchpad may have been put away.
+show_self() {
+  local shown
+  shown=$(hyprctl monitors -j 2>/dev/null | jq -r '.[] | select(.focused) | .specialWorkspace.name')
+  if [[ $shown != special:scratchpad ]]; then
+    hyprctl dispatch 'hl.dsp.workspace.toggle_special("scratchpad")' >/dev/null 2>&1
+  fi
+  if [[ -n $self ]]; then
+    hyprctl dispatch "hl.dsp.focus({ window = \"address:$self\" })" >/dev/null 2>&1
+  fi
+}
+show_self
+
+# word itself trims quotes, punctuation and stray newlines from whatever was
+# pasted, and refuses a whole sentence, so none of that is repeated here.
+text=${words[*]}
+clear
+shown=$(printf '%s' "$text" | tr -s '[:space:]' ' ' | cut -c1-60)
+printf '\n  Looking up “%s” (%s)…\n\n' "$shown" "$name"
+
+# Under XDG_RUNTIME_DIR and removed on the way out, as msg-peek does with
+# mail: a 0700 tmpfs that goes away with the session. Not exec'd into less,
+# so the trap is still there to run when the window is closed.
+dir=$(mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" word-peek.XXXXXXXX) || exit 1
+trap 'rm -rf "$dir"' EXIT
+# Closing the window (SUPER + W) hangs up on this shell, and a hangup that
+# is not trapped kills it without running the EXIT trap -- a test run left
+# its directory behind exactly that way. Turning the signals into an exit
+# runs the trap.
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+
+# word's progress lines go to stderr, which is this terminal, so they appear
+# as each source answers; the page goes to the file. Rendered for this
+# window's width, since word cannot ask a file how wide the terminal is; two
+# columns short so a line never lands exactly on the edge.
+cols=$(stty size </dev/tty 2>/dev/null | cut -d' ' -f2)
+[[ $cols =~ ^[0-9]+$ ]] || cols=80
+page=$dir/page
+word "--$lang" --format terminal --width $((cols - 2)) -- "$text" >"$page"
+status=$?
+if [[ ! -s $page ]]; then
+  fail "The lookup failed (word exited with $status). The lines above say why."
+fi
+
+# The page's first line is its title, "malicious ⇄ pahatahtlik"; without its
+# colour codes it is the notification's body.
+title=$(head -n1 "$page" | sed 's/\x1b\[[0-9;]*m//g')
+
+# Tell the user the page is ready, but only if they have moved away from it.
+# In the background so the pager opens now; --wait keeps notify-send alive to
+# report a click on the action, which then brings the scratchpad and this
+# window back the same way the start did.
+active=$(hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty')
+if [[ -z $self || $active != "$self" ]]; then
+  (
+    action=$(notify-send --app-name="Word lookup" --wait --action=show="Show" \
+      "Word lookup ready" "$title" 2>/dev/null)
+    [[ $action == show ]] && show_self
+  ) &
+fi
+
+# The same pager and flags as leave-peek and msg-peek, for their reasons: -R
+# passes the colours through, -P pins the hint so it cannot scroll away, -c
+# paints from the top whatever this TERM's alternate screen does, -~ blanks
+# the tildes past the end, and --quit-on-intr lets Ctrl-C close it as well as
+# q. No -S: word has already wrapped every line to the window.
+clear
+less -R -c -~ --quit-on-intr -Ps'  q to close ' "$page"

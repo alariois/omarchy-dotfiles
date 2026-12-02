@@ -207,6 +207,8 @@ bin/files-here                            SUPER+SHIFT+F, the mirror of it (linke
 bin/tmux-cwd                              the pane on screen, for both (linked)
 bin/peek-here                             toast where those two keys would open, or imv's image (linked)
 bin/paste-here                            clipboard image saved there, its path copied (linked)
+bin/word                                  spelling + meaning of a word, English and Estonian (linked)
+bin/word-peek                             SUPER+ALT+(SHIFT+)D, ask for a word, page in a scratchpad window (linked)
 nautilus/term-here.py                     the Nautilus half of it (linked)
 omarchy-shell/workspaces/                 monitor-aware bar workspace markers (linked)
 setup/targets.sh                          the delta table -- single source of truth
