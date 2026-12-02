@@ -552,6 +552,20 @@ o.window("^(word-peek)$", {
 -- defaults, which load before this file, so the opacity above still wins.
 o.window("^(word-peek)$", { tag = "+terminal" })
 
+-- The lookup's picture: the Wikipedia image word-peek opens in imv beside
+-- the page, under an app-id of its own (imv -i). On the scratchpad with the
+-- page, so SUPER + S hides and shows the two together, and silent and
+-- without focus, so the page keeps the keys. word-peek sizes and places
+-- both windows once the picture is up, which is why no size or position is
+-- given here; opaque, like the page, because it is for looking at.
+o.window("^(word-peek-picture)$", {
+  workspace = "special:scratchpad silent",
+  float = true,
+  no_initial_focus = true,
+  tag = "-default-opacity",
+  opacity = "1.0 1.0",
+})
+
 -- A bare command, like paste-here's: word-peek puts up the popup first and
 -- opens the terminal itself, with its own `setsid uwsm-app --`, only once
 -- there is a word -- so Escape in the popup leaves no window behind.

@@ -212,9 +212,10 @@ LINKS=(
   #
   # No PACKAGES entry: stdlib Python like leave, and word-peek needs only
   # omarchy-menu-input, jq, notify-send, less, foot (whose key binding is
-  # the window's p, for pronunciation) and mpv, which Omarchy ships. No secrets
-  # either -- every source it reads (Google's Translate-extension endpoint,
-  # dictionaryapi.dev, Sõnaveeb, arhiiv.eki.ee, TartuNLP, Datamuse) is open.
+  # the window's p, for pronunciation), mpv, curl and imv (the picture),
+  # which Omarchy ships. No secrets either -- every source it reads
+  # (Google's Translate-extension endpoint, dictionaryapi.dev, Sõnaveeb,
+  # arhiiv.eki.ee, TartuNLP, Datamuse, Wikipedia) is open.
   # The Claude fallback uses the claude CLI's own login, so on a machine
   # without one the page simply has no Claude section.
   "$HOME/.local/bin/word|bin/word"

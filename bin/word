@@ -88,8 +88,8 @@ class NotFound(Exception):
 
 # --------------------------------------------------------------------- HTTP --
 
-def http(url, *, json_body=None, tries=2):
-    headers = {"User-Agent": UA, "Accept-Language": "en,et;q=0.8"}
+def http(url, *, json_body=None, tries=2, ua=UA):
+    headers = {"User-Agent": ua, "Accept-Language": "en,et;q=0.8"}
     data = None
     if json_body is not None:
         data = json.dumps(json_body).encode()
@@ -454,6 +454,79 @@ def eki(code, word):
     return {"url": url, "fuzzy": "laiendatud otsingut" in info, "articles": articles}
 
 
+# Wikimedia's API policy asks for an agent that says what it is rather than
+# passing for a browser; nothing in it identifies the user.
+WIKI_UA = "word-lookup/1.0 (personal dictionary lookup script)"
+
+# Search results that are not the thing itself: disambiguation pages, and
+# the films, albums and bands named after ordinary words. Matched against
+# Wikipedia's one-line description.
+NOT_THE_THING = re.compile(
+    r"topics referred to by the same term|disambiguation|\b(film|album|song|single|band"
+    r"|novel|video game|television|series|show|podcast|episode|musician|singer|rapper"
+    r"|actor|actress|company|brand|surname|given name)\b", re.I)
+
+
+def wikipedia_picture(word, context=None):
+    """The lead image of the Wikipedia article about an English word.
+
+    A search, with the chosen meaning's definition as context when there is
+    one: "bearing" plus "a machine part supporting a shaft" finds Bearing
+    (mechanical), not a compass bearing. Only an article named for the word
+    itself counts -- its title, less any "(...)", is the word or starts with
+    it -- because the search alone wanders: given a youth camp's definition
+    it offers YMCA first. An abstract word usually has only a disambiguation
+    page, which is skipped, so "malicious" gets no picture, which is right.
+    """
+    # Searching is what Wikipedia rate-limits -- a burst of test lookups got
+    # HTTP 429 -- so a word with no meaning to steer by is first asked for by
+    # title, which is cheap and follows redirects: "tea" is the article Tea.
+    # Only a title that is a disambiguation page or has no image falls back
+    # to a search.
+    #
+    # A chosen meaning goes the other way, straight to a search, because its
+    # word's own title is so often the disambiguation page: Bearing is.
+    # The context goes in as plain words, the first eight: EKI's definitions
+    # carry "(nt pilsen)", "8–12 °C" and dashes, which the search reads as
+    # syntax -- the lager one found nothing at all.
+    if context:
+        words = re.findall(r"[^\W_]+", context)[:8]
+        picture = wikipedia_query_picture(word, {"generator": "search", "gsrlimit": 6,
+                                                 "gsrsearch": " ".join([word] + words)})
+        if picture:
+            return picture
+    else:
+        picture = wikipedia_query_picture(word, {"titles": word, "redirects": 1})
+        if picture:
+            return picture
+    return wikipedia_query_picture(word, {"generator": "search", "gsrlimit": 6,
+                                          "gsrsearch": word})
+
+
+def wikipedia_query_picture(word, how):
+    params = {"action": "query", "prop": "pageimages|description|pageprops",
+              "piprop": "thumbnail", "pithumbsize": 800, "ppprop": "disambiguation",
+              "format": "json", "formatversion": 2, **how}
+    data = json.loads(http("https://en.wikipedia.org/w/api.php?"
+                           + urllib.parse.urlencode(params), ua=WIKI_UA))
+    pages = sorted(data.get("query", {}).get("pages", []), key=lambda p: p.get("index", 0))
+
+    def base(p):
+        return fold(re.sub(r"\s*\(.*\)$", "", p["title"]))
+
+    usable = [p for p in pages if p.get("thumbnail")
+              and "disambiguation" not in p.get("pageprops", {})
+              and not NOT_THE_THING.search(p.get("description", "") + " " + p["title"])]
+    pick = (next((p for p in usable if base(p) == fold(word)), None)
+            or next((p for p in usable if base(p).startswith(fold(word))), None))
+    if pick is None:
+        return None
+    thumb = pick["thumbnail"]
+    return {"title": pick["title"], "description": pick.get("description", ""),
+            "image": thumb["source"], "width": thumb.get("width"), "height": thumb.get("height"),
+            "page": "https://en.wikipedia.org/wiki/" + q(pick["title"].replace(" ", "_"))}
+
+
 def tartunlp(text, src, tgt):
     data = json.loads(http("https://api.tartunlp.ai/translation/v2",
                            json_body={"text": text, "src": src, "tgt": tgt}))
@@ -699,6 +772,8 @@ def lookup_english(lk):
     if correction:
         lk.progress.say(f"→  spelling: {query} → {word}")
 
+    # The picture is searched for alongside the rest, not after it.
+    picture_f = lk.spawn(f"Wikipedia picture ({word})", wikipedia_picture, word, None)
     en = english_side(lk, word, g0 if same(word, query) else None)
 
     # A dictionary has to know the word before anything is built on it.
@@ -747,7 +822,15 @@ def lookup_english(lk):
     if sonaveeb_english(et):
         translations.append(("et → en", f"Sõnaveeb, for {et['word']}", sonaveeb_english(et)))
 
-    return finish(lk, word, correction, alternatives, en, et, translations, known=True)
+    res = finish(lk, word, correction, alternatives, en, et, translations, known=True)
+    res["picture"] = with_picture_source(lk, picture_f.result())
+    return res
+
+
+def with_picture_source(lk, picture):
+    if picture:
+        lk.source("Wikipedia, for the picture", picture["page"])
+    return picture
 
 
 def lookup_estonian(lk):
@@ -826,6 +909,17 @@ def lookup_estonian(lk):
             lk.source("TartuNLP", "https://translate.ut.ee/")
     counterparts = uniq(counterparts)
 
+    # The picture is for the first counterpart, which is nearly always the
+    # one the English section ends up with; searched for alongside it, with
+    # the chosen meaning's definition to steer it (bearing, the machine part).
+    def picture_context(english):
+        if sense_hint and same(english, sense_hint["word"]):
+            return sense_hint["gloss"]
+        return None
+    picture_f = (lk.spawn(f"Wikipedia picture ({counterparts[0]})", wikipedia_picture,
+                          counterparts[0], picture_context(counterparts[0]))
+                 if counterparts else None)
+
     en = None   # chosen as in lookup_english
     for candidate in counterparts[:2]:
         side = english_side(lk, candidate)
@@ -852,6 +946,11 @@ def lookup_estonian(lk):
         lk.source("Google Translate", g["url"])
 
     res = finish(lk, word, correction, alternatives, en, et, translations, known=True)
+    picture = picture_f.result() if picture_f else None
+    if en and counterparts and not same(en["word"], counterparts[0]):
+        picture = lk.call(f"Wikipedia picture ({en['word']})", wikipedia_picture,
+                          en["word"], picture_context(en["word"]))
+    res["picture"] = with_picture_source(lk, picture)
     # The English section explains its word in every sense Oxford knows;
     # this says which one the chosen meaning is, when that is the word shown.
     res["sense"] = sense
@@ -1118,6 +1217,12 @@ def render(res):
     c = res["correction"]
     if c:
         out += [f"Asked for **{c['from']}** → looked up **{c['to']}** ({c['how']}).", ""]
+    # word-peek shows the picture in a window of its own; this says what it
+    # is of, since it is a guess like any search result.
+    pic = res.get("picture")
+    if pic:
+        about = f" -- {pic['description']}" if pic["description"] else ""
+        out += [f"Picture: *{pic['title']}*, from Wikipedia{about}.", ""]
     if res["alternatives"]:
         out += [f"Other spellings it could be: {clip(res['alternatives'], 5)}", ""]
     if not res["known"]:
@@ -1366,6 +1471,7 @@ def write_meta(path, res):
         meta = {"en": res["word"], "en_audio": english_audio(res["word"])[-1:]}
     else:
         meta = {"en": None, "en_audio": []}
+    meta["picture"] = res.get("picture")
     tmp = f"{path}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False)

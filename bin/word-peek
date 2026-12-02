@@ -112,7 +112,38 @@ esac
 # inside the window to say so in the pager's prompt. Without foot the window
 # opens as before, with no p key.
 if ((${#words[@]} == 0)); then
-  text=$(omarchy-menu-input "$prompt" --width 440) || exit 0
+  # Ctrl+W deletes the previous word in the popup, as it does in a shell.
+  # Omarchy's text fields know Backspace, Ctrl+Backspace (a word) and Ctrl+U
+  # (everything) -- Commons/Util.qml, shared by every menu and filter, and
+  # not ours to edit. So while this popup is up, and only then, Hyprland
+  # turns Ctrl+W into Ctrl+Backspace for whatever has the keyboard, which is
+  # the popup. Sent as a key press and release a moment apart, the way
+  # Omarchy's own SUPER + C sends its chord, since a single send_shortcut can
+  # leave the key stuck. Repeating, so holding it eats words like Backspace
+  # eats letters.
+  #
+  # Nothing else on this machine binds Ctrl+W at the Hyprland level, so the
+  # unbind takes nothing away; it must happen, though, or Ctrl+W would stop
+  # closing browser tabs and deleting words in terminals everywhere. Hence
+  # the traps until it is done, and the unbind before the exec below, which
+  # would otherwise take the EXIT trap with it.
+  hyprctl eval 'hl.bind("CTRL + W", function()
+    hl.dispatch(hl.dsp.send_key_state({ mods = "CTRL", key = "BackSpace", state = "down" }))
+    hl.timer(function()
+      hl.dispatch(hl.dsp.send_key_state({ mods = "CTRL", key = "BackSpace", state = "up" }))
+    end, { timeout = 50, type = "oneshot" })
+  end, { repeating = true, description = "Delete word in the word lookup popup" })' >/dev/null 2>&1
+  ctrl_w_off() { hyprctl eval 'hl.unbind("CTRL + W")' >/dev/null 2>&1; }
+  trap ctrl_w_off EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  text=$(omarchy-menu-input "$prompt" --width 440)
+  asked=$?
+  ctrl_w_off
+  trap - EXIT HUP INT TERM
+  ((asked == 0)) || exit 0
   [[ -n ${text//[[:space:]]/} ]] || exit 0
   if command -v foot >/dev/null; then
     exec setsid uwsm-app -- env WORD_PEEK_SAY=1 foot --app-id=word-peek --title="$title" \
@@ -204,7 +235,12 @@ keep_clipboard() {
   setsid -f wl-copy -- "$now" >/dev/null 2>&1
 }
 
-trap 'keep_clipboard; rm -rf "$dir"' EXIT
+# The picture window, if one was opened, closes with this one.
+close_picture() {
+  [[ -s $dir/picture.pid ]] && kill "$(<"$dir/picture.pid")" 2>/dev/null
+}
+
+trap 'keep_clipboard; close_picture; rm -rf "$dir"' EXIT
 # Closing the window (SUPER + W) hangs up on this shell, and a hangup that
 # is not trapped kills it without running the EXIT trap -- a test run left
 # its directory behind exactly that way. Turning the signals into an exit
@@ -245,6 +281,98 @@ if [[ -z $self || $active != "$self" ]]; then
     [[ $action == show ]] && show_self
   ) &
 fi
+
+# The picture, when word found one: the lead image of the Wikipedia article
+# about the page's English word, in imv beside this window. In a window of
+# its own because less, which shows the page, can draw only text -- an image
+# sent through it arrives as garbage, whatever the terminal can do.
+#
+# imv -i names the window word-peek-picture, which the rule in
+# hypr/bindings.lua floats silently on the scratchpad without focus, so it
+# comes and goes with SUPER + S along with the page and never takes the keys.
+# This then sets the pair side by side, centred on the monitor in front: the
+# picture as tall as this window, as wide as its shape asks, and narrowed
+# if the monitor is not wide enough for both. Then focus comes back here, in
+# case the rule was not enough.
+#
+# In the background, so the page is readable while the image downloads; the
+# viewer's pid is kept in $dir for close_picture, which the EXIT trap runs.
+show_picture() {
+  local url name img pic iw ih geom lx ly px py pw ph mx my
+  url=$(jq -r '.picture.image // empty' "$dir/meta.json" 2>/dev/null)
+  [[ -n $url ]] && command -v imv >/dev/null || return 0
+  iw=$(jq -r '.picture.width // 4' "$dir/meta.json")
+  ih=$(jq -r '.picture.height // 3' "$dir/meta.json")
+  # Named for the article, so imv's title bar says what it shows. The
+  # extension is the URL's: Wikipedia renders SVGs to PNG, keeping .svg in
+  # the name, so the last one counts.
+  name=$(jq -r '.picture.title' "$dir/meta.json" | tr -c '[:alnum:] ()_-' '_')
+  img=$dir/${name:-picture}.$(sed -E 's/\?.*//; s/.*\.//' <<<"$url" | tr -cd '[:alnum:]')
+  curl -fsS --max-time 15 -A 'word-lookup/1.0 (personal dictionary lookup script)' \
+    -o "$img" "$url" || return 0
+
+  # Logical pixels throughout: monitor size over its scale, less the bar's
+  # reserved strip. 16 px between the windows and around the pair. Worked
+  # out before imv starts, so the window can open where it belongs.
+  [[ -n $self ]] && geom=$(hyprctl -j monitors 2>/dev/null | jq -r \
+    --argjson iw "$iw" --argjson ih "$ih" \
+    --argjson self "$(hyprctl clients -j | jq --arg a "$self" '.[] | select(.address == $a) | .size')" '
+    .[] | select(.focused)
+    | (.reserved // [0,0,0,0]) as $r
+    | (.x + $r[0]) as $ax | (.y + $r[1]) as $ay
+    | ((.width / .scale | floor) - $r[0] - $r[2]) as $aw
+    | ((.height / .scale | floor) - $r[1] - $r[3]) as $ah
+    | 16 as $gap | $self[0] as $lw | $self[1] as $lh
+    | ([$lh, $ah - 2 * $gap] | min) as $h0
+    | ([($h0 * $iw / $ih | floor), ($aw - $lw - 3 * $gap)] | min) as $room
+    | (if $room >= 280 then $room else ([$h0 * $iw / $ih, $aw * 0.4] | min | floor) end) as $pw
+    | ([$h0, ($pw * $ih / $iw | floor)] | min) as $ph
+    | (if $room >= 280 then ($ax + ($aw - $lw - $gap - $pw) / 2 | floor)
+       else ($ax + ($aw - $lw) / 2 | floor) end) as $lx
+    | ($ay + ($ah - $lh) / 2 | floor) as $ly
+    | (if $room >= 280 then $lx + $lw + $gap else $ax + $aw - $pw - $gap end) as $px
+    | ($ly + ($lh - $ph) / 2 | floor) as $py
+    | "\($lx) \($ly) \($px) \($py) \($pw) \($ph) \(.x) \(.y)"')
+  read -r lx ly px py pw ph mx my <<<"${geom:-}"
+
+  # The picture's size and place as a window rule, set just before imv
+  # starts, so its first frame is already the right one -- placed after it
+  # appears, it opened at the image's own size in mid-screen and then jumped.
+  # A rule's move counts from the monitor's corner, not the layout's, hence
+  # less the monitor's position. Named, so each lookup rewrites the one rule
+  # instead of piling up new ones.
+  # Run outside a lookup window, from a shell, there is no page to sit
+  # beside; the picture is then just centred, rather than left wherever the
+  # last lookup's rule put it.
+  if [[ -n ${mx:-} ]]; then
+    hyprctl eval "hl.window_rule({ name = \"word-peek-picture-place\",
+      match = { class = \"^(word-peek-picture)\$\" },
+      size = { $pw, $ph }, move = { $((px - mx)), $((py - my)) } })" >/dev/null 2>&1
+  else
+    hyprctl eval "hl.window_rule({ name = \"word-peek-picture-place\",
+      match = { class = \"^(word-peek-picture)\$\" },
+      size = { 640, 480 }, center = true })" >/dev/null 2>&1
+  fi
+
+  imv -i word-peek-picture "$img" >/dev/null 2>&1 &
+  echo $! >"$dir/picture.pid"
+
+  for _ in {1..40}; do
+    pic=$(hyprctl clients -j 2>/dev/null |
+      jq -r --argjson pid "$(<"$dir/picture.pid")" '.[] | select(.pid == $pid) | .address' | head -1)
+    [[ -n $pic ]] && break
+    sleep 0.05
+  done
+  [[ -n $pic && -n ${mx:-} ]] || return 0
+
+  # The rule should already have placed the picture; this is the same again
+  # by dispatcher, in case it did not, and then the page moves aside for it.
+  hyprctl dispatch "hl.dsp.window.resize({ x = $pw, y = $ph, relative = false, window = \"address:$pic\" })" >/dev/null 2>&1
+  hyprctl dispatch "hl.dsp.window.move({ x = $px, y = $py, relative = false, window = \"address:$pic\" })" >/dev/null 2>&1
+  hyprctl dispatch "hl.dsp.window.move({ x = $lx, y = $ly, relative = false, window = \"address:$self\" })" >/dev/null 2>&1
+  hyprctl dispatch "hl.dsp.focus({ window = \"address:$self\" })" >/dev/null 2>&1
+}
+show_picture &
 
 # The same pager and flags as leave-peek and msg-peek, for their reasons: -R
 # passes the colours through, -P pins the hint so it cannot scroll away, -c
