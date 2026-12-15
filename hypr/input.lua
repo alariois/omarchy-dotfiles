@@ -36,6 +36,18 @@ hl.config({
   },
 })
 
+-- The Kinesis Advantage 360 Pro runs its own firmware layout
+-- (~/projects/Adv360-Pro-ZMK) and none of the remaps above fit it: its
+-- compose macros (š ž õ ä ö ü) send ScrollLock as the Compose key, its Esc
+-- key must stay Escape, and it has its own Super and Caps Lock (caps word)
+-- keys. A device's kb_options replace the global ones for that device, so it
+-- gets a plain US layout with ScrollLock as Compose. Its e2e tests rely on
+-- this too (they tap Esc between tests and type compose letters).
+hl.device({
+  name = "kinesis-corporation-adv360-pro-keyboard",
+  kb_options = "compose:sclk",
+})
+
 -- Touchpad scroll direction. Stock Omarchy leaves natural_scroll off, which is
 -- the "traditional" direction: two fingers down scrolls the view down, so the
 -- content moves up under them. This flips it to the macOS behaviour, where the
