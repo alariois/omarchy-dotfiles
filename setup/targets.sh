@@ -121,8 +121,8 @@ LINKS=(
   "$HOME/.local/bin/slack-launch|bin/slack-launch"
   "$HOME/.local/share/applications/slack.desktop|slack/slack.desktop"
 
-  # SUPER+SHIFT+Y: back to the YouTube on workspace 6, or a new one when there
-  # is none there or you are already on 6.
+  # SUPER+SHIFT+Y: back to the YouTube on either screen's workspace 6, or a
+  # new one when there is none there or you are already on a 6.
   "$HOME/.local/bin/youtube-launch|bin/youtube-launch"
 
   # SUPER+ALT+P: play or pause YouTube from any workspace, resuming the video

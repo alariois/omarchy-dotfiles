@@ -158,6 +158,67 @@ hl.unbind("SUPER + ALT + L")
 o.bind("SUPER + ALT + L", "When to leave",
   "setsid uwsm-app -- xdg-terminal-exec --app-id=leave-peek --title=Leave -e leave-peek")
 
+-- Window rules that open an app on workspace 5 or 6 of the screen in focus,
+-- for the chat and break apps below.
+--
+-- Omarchy 4.5 gives every monitor its own workspaces 1-10, which Hyprland
+-- numbers in a block of ten per monitor: the laptop 1-10, the next monitor
+-- 11-20 (default/hypr/monitor-workspaces.lua). Super + 5 goes to the focused
+-- monitor's 5. A window rule's `workspace` is Hyprland's own number, though,
+-- so `workspace = "5"` meant the laptop's 5, and Hyprland created it on
+-- whichever monitor had focus. Opened from the external monitor, Slack sat
+-- there on a workspace from the laptop's block: that bar showed it as an
+-- extra 5 after its own ten, where Omarchy lists an unplugged monitor's
+-- workspaces, the laptop's bar lit its own 5 for a window on the other screen,
+-- and the next config reload renumbered it into whichever of the external
+-- monitor's ten was free.
+--
+-- So these rules name a slot, as Super + number does, and each points at that
+-- slot of the focused monitor's block. They are pointed again when focus moves
+-- to a monitor with another block. Rewriting a rule schedules a window state
+-- refresh, and monitor.focused fires on every hop between screens, so they
+-- are rewritten only when the block changes, as Omarchy's qconsole does with
+-- its workspace rule.
+local slot_rules = {}
+local slot_base = 0 -- the laptop's block, until Hyprland has a monitor
+
+local function write_slot_rule(i)
+  hl.window_rule({
+    name = "dotfiles-slot-" .. i,
+    match = { class = slot_rules[i].class },
+    workspace = tostring(slot_base + slot_rules[i].slot),
+  })
+end
+
+local function slot_window(class, slot)
+  slot_rules[#slot_rules + 1] = { class = class, slot = slot }
+  write_slot_rule(#slot_rules)
+end
+
+-- monitor.focused hands over the monitor focus moved to. Asked for the active
+-- monitor from inside it, Hyprland still answers with the one it left.
+local function point_slot_rules(monitor)
+  monitor = monitor or hl.get_active_monitor()
+  if not monitor then
+    return
+  end
+
+  local base = o.workspaces.workspace_id(monitor, 1) - 1
+  if base == slot_base then
+    return
+  end
+
+  slot_base = base
+  for i = 1, #slot_rules do
+    write_slot_rule(i)
+  end
+end
+
+-- A config reload runs with a monitor in focus, so the rules start out on its
+-- block.
+point_slot_rules()
+hl.on("monitor.focused", point_slot_rules)
+
 -- SUPER + SHIFT + S: Slack, in place of Omarchy's Google Maps.
 --
 -- The unbind is required for the same reason as Gmail's above: Omarchy's
@@ -188,8 +249,13 @@ o.bind("SUPER + ALT + L", "When to leave",
 hl.unbind("SUPER + SHIFT + S")
 o.bind("SUPER + SHIFT + S", "Slack", "slack-launch")
 
+-- Slack opens on the focused screen's 5, the chat corner, and focus follows
+-- it there.
+slot_window("^([Ss]lack)$", 5)
+
 -- SUPER + SHIFT + W: WhatsApp, in place of Omarchy's Omawrite.
--- SUPER + SHIFT + Q: Messenger. Both open on workspace 5, next to Slack.
+-- SUPER + SHIFT + Q: Messenger. Both open on the focused screen's 5, the
+-- workspace Slack opens on.
 --
 -- Both need the unbind for the same reason as Gmail's and Slack's above:
 -- Omarchy's o.bind() drops the hl.bind() handle, so there is no object to
@@ -217,12 +283,12 @@ o.bind("SUPER + SHIFT + Q", "Messenger",
 -- Same two classes, as plain regexes this time -- window rules match on their
 -- own, without the helper's `\b` wrapping.
 --
--- `workspace` is Hyprland's "open here" rule and takes a string. It is not
--- `pin`, which means "show on every workspace". Deliberately not "5 silent":
--- pressing the key should land you on the window, and silent would open it out
--- of sight on a workspace you are not looking at.
-o.window("^chrome-web\\.whatsapp\\.com__.*$", { workspace = "5" })
-o.window("^chrome-www\\.facebook\\.com__messages.*$", { workspace = "5" })
+-- slot_window (above Slack) gives each a `workspace` rule, Hyprland's "open
+-- here". It is not `pin`, which means "show on every workspace". Deliberately
+-- not silent: pressing the key should land you on the window, and silent would
+-- open it out of sight on a workspace you are not looking at.
+slot_window("^chrome-web\\.whatsapp\\.com__.*$", 5)
+slot_window("^chrome-www\\.facebook\\.com__messages.*$", 5)
 
 -- SUPER + SHIFT + C: Google Calendar, in place of Omarchy's HEY calendar.
 --
@@ -300,20 +366,21 @@ o.bind("SUPER + E", "Superhands Team picker", "superhands-team --picker")
 o.bind("SUPER + SHIFT + ALT + T", "Monkeytype",
   "omarchy-launch-or-focus-webapp 'chrome-monkeytype\\.com__' 'https://monkeytype.com/'")
 
--- It opens on workspace 6, beside YouTube: both are breaks, kept off the
--- workspaces you work on. Not "6 silent", for the reason given in the WhatsApp
--- block: pressing the key should take you there.
-o.window("^chrome-monkeytype\\.com__.*$", { workspace = "6" })
+-- It opens on the focused screen's 6, beside YouTube: both are breaks, kept
+-- off the workspaces you work on. Not silent, for the reason given in the
+-- WhatsApp block: pressing the key should take you there.
+slot_window("^chrome-monkeytype\\.com__.*$", 6)
 
--- SUPER + SHIFT + Y: YouTube, which opens on workspace 6.
+-- SUPER + SHIFT + Y: YouTube, which opens on the focused screen's 6.
 --
 -- Video is the one thing that should never share a workspace with what you
 -- are working on -- it is either what you are watching or it is in the way --
 -- so it gets a workspace of its own, one past the chat corner on 5.
 --
 -- Omarchy's binding opens a new window on every press. bin/youtube-launch
--- keeps that on workspace 6 only; from anywhere else it takes you back to the
--- YouTube already open on 6, and opens a new one only when there is none. The
+-- keeps that on a workspace 6 only; from anywhere else it takes you back to
+-- the YouTube already open on either screen's 6, and opens a new one only when
+-- there is none. The
 -- unbind is required for the usual reason -- see the Gmail block above.
 hl.unbind("SUPER + SHIFT + Y")
 o.bind("SUPER + SHIFT + Y", "YouTube", "youtube-launch")
@@ -321,9 +388,9 @@ o.bind("SUPER + SHIFT + Y", "YouTube", "youtube-launch")
 -- Matched with Omarchy's own pattern for this window rather than the
 -- `^chrome-...` shape used above, since default/hypr/apps/browser.lua already
 -- catches it as `^.+-youtube\.com__.*$` -- browser-agnostic, so it still holds
--- if the default browser stops being Chromium. Not "6 silent", for the reason
+-- if the default browser stops being Chromium. Not silent, for the reason
 -- given in the WhatsApp block: pressing the key should take you to the video.
-o.window("^.+-youtube\\.com__.*$", { workspace = "6" })
+slot_window("^.+-youtube\\.com__.*$", 6)
 
 -- SUPER + ALT + P: play or pause YouTube, from any workspace.
 --
