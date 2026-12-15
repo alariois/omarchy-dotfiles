@@ -13,6 +13,13 @@
 #   bwu access --no-owners     # any of these without the group Owners' members
 #   bwu access -o access.csv   # any of these, written to a file
 #
+# Two lists are this too, though bwu access --help leaves them out: those of
+# `bwu collection list`, which bin/bw-collection runs this for, with
+# --list-collections -- each collection and how many items it holds -- or
+# --list-members -- each member and how many items they reach. Both start
+# with how many items each account has in all: in each organisation, an item
+# in several collections counted once, and in its My Vault.
+#
 # Run through bwu, the shell function in shell/bashrc, which unlocks the
 # accounts first and hands this their keys, in BW_KEYS, for its run alone; not
 # by hand.
@@ -196,6 +203,9 @@ while (( $# )); do
     --no-owners)   no_owners=true; shift ;;
     --items)       view=items; shift ;;
     --collections) view=collections; shift ;;
+    # bwu collection list's, by way of bin/bw-collection.
+    --list-collections) view=list-collections; shift ;;
+    --list-members)     view=list-members; shift ;;
     --csv|--tsv|--md|--json) format=${1#--}; shift ;;
     -o|--output)   value "$1" $#; output=$2; shift 2 ;;
     --output=*)    output=${1#*=}; shift ;;
@@ -451,6 +461,16 @@ $cached || for name in "${names[@]}"; do
     { check_key "$name"; progress_done; die "bw could not list $name's organisations ($(why))"; }
   mine=$(bw_read "$name" list collections | jq -c 'map(.id)') ||
     { check_key "$name"; progress_done; die "bw could not list $name's collections ($(why))"; }
+  # How many items the account keeps in My Vault, outside any organisation:
+  # for the count at the top of bwu collection list. Only for an account in an
+  # organisation -- one in none is not reported on. The vault goes from bw to
+  # jq through a pipe, and only the count comes out.
+  personal=null
+  if printf '%s' "$orgs" | jq -e 'length > 0' >/dev/null; then
+    progress "$name: My Vault"
+    personal=$(bw_read "$name" list items | jq '[.[] | select(.organizationId == null)] | length') ||
+      { check_key "$name"; progress_done; die "bw could not list $name's items ($(why))"; }
+  fi
   while IFS=$'\t' read -r oid oname; do
     [[ $seen != *" $oid "* ]] || continue
     progress "$oname: members"
@@ -478,10 +498,11 @@ $cached || for name in "${names[@]}"; do
             jq -c 'map({id, name, type, collectionIds: (.collectionIds // [])})') ||
       { check_key "$name"; progress_done; die "bw could not list $oname's items ($(why))"; }
     report+=$(printf '%s\n' "$orgs" "$org_members" "$cols" "[${details//$'\n'/,}null]" "$items" "$mine" "$groups_json" |
-              jq -sc --arg account "$name" --arg id "$oid" '
+              jq -sc --arg account "$name" --arg id "$oid" --argjson personal "$personal" '
                 {account: $account, id: $id, name: (.[0][] | select(.id == $id) | .name),
                  members: .[1], collections: .[2], details: (.[3] | map(select(.))),
-                 items: .[4], mine: .[5], groupList: (.[6].groups // null), groupsWhy: (.[6].why // null)}')$'\n' ||
+                 items: .[4], mine: .[5], groupList: (.[6].groups // null), groupsWhy: (.[6].why // null),
+                 personal: $personal}')$'\n' ||
       { progress_done; die "bw gave $oname in a form bwu does not know"; }
   done < <(printf '%s' "$orgs" | jq -r '.[] | [.id, .name] | @tsv')
 done
@@ -532,7 +553,7 @@ bold=false
 [[ -z $output && -t 1 ]] && bold=true
 rendered=$(printf '%s' "$report" | jq -rs \
   --arg view "$view" --arg format "$format" --argjson bold "$bold" \
-  --argjson who "$filters" --arg item "${item,,}" --arg collection "${collection,,}" --arg asof "$asof" \
+  --argjson who "$filters" --arg item "${item,,}" --arg collection "${collection,,}" --arg org "${org,,}" --arg asof "$asof" \
   --argjson no_owners "$no_owners" '
   def role: {"0": "Owner", "1": "Admin", "2": "User", "3": "Manager", "4": "Custom"}[tostring] // "?";
   def standing: {"-1": "revoked", "0": "invited", "1": "accepted"}[tostring];
@@ -633,7 +654,68 @@ rendered=$(printf '%s' "$report" | jq -rs \
           elif .groupsWhy then "who is in them could not be read -- \(.groupsWhy) -- so access through one is missing here"
           else "who is in them was not read when this was kept -- bwu access --update reads it" end)] as $groupnotes
 
-  | if $view == "collections" then
+  # For the two lists of bwu collection list. Collections you are not in --
+  # any of them, whatever --collection shows: bw gives you none of their
+  # items, so a count that may hold some is a least, with a + after it.
+  | [$orgs[] | [.collections[] | select(.mine | not) | .name] as $u | select($u | length > 0)
+     | "\(.name): you are not in \($u | some_of), so \($u | plural("its"; "their")) items are not counted: ? where they would be, and + after a count that may lack some"] as $unseen
+  # How many items each account has in all, at the top: in each organisation
+  # shown, an item in several collections counted once, and -- unless --org
+  # narrowed them -- in My Vault, which bw-access counts from what it reads,
+  # and a cache from before it did lacks.
+  | def items($plus): "\(.)\($plus) " + (if . == 1 and $plus == "" then "item" else "items" end);
+    [$orgs | group_by(.account)[] | . as $os
+     | ([$os[] | {n: (.items | length), more: any(.collections[]; .mine | not), at: "in \(.name)"}]
+        + (if $org == "" and $os[0].personal != null then [{n: $os[0].personal, more: false, at: "in My Vault"}] else [] end))
+     | (if any(.[]; .more) then "+" else "" end) as $plus
+     | "\($os[0].account) account: "
+       + (if length == 1 then (.[0].n | items($plus)) + " \(.[0].at)"
+          else (map(.n) | add | items($plus)) + " in all -- "
+               + (map("\(.n)\(if .more then "+" else "" end) \(.at)") | join(", ")) end)] as $title
+  | [if $org == "" then $orgs | group_by(.account)[] | select(.[0].personal == null)
+       | "My Vault of \(.[0].account) is not counted: what bwu access kept is from before it counted it -- --update reads it anew"
+     else empty end] as $vaultnotes
+
+  | if $view == "list-collections" then
+      # Each collection: how many items are in it, and how many members reach
+      # it -- with + when it is given to a group whose members are not known.
+      {columns: ["ORGANISATION", "COLLECTION", "ITEMS", "MEMBERS"],
+       keep: 1, gap: 1, title: $title,
+       rows: [$orgs[] as $o | $o.collections[] | select(.name | holds($collection)) as $c
+              | [$o.name, $c.name, $c.count,
+                 (if $c.unknown then "?"
+                  else ([$c.access | keys[] | $o.byid[.] // empty | select(matches)] | length | tostring)
+                       + (if $o.groupList == null and ($c.groups | length) > 0 then "+" else "" end) end)]],
+       notes: $nomatch + $skipnotes + $unread + $unseen + $groupnotes + $vaultnotes
+         + (if any($orgs[].items[]; (.collectionIds | length) > 1)
+            then ["an item in several collections counts in each of them, so ITEMS adds up to more than the total at the top"]
+            else [] end)}
+
+    elif $view == "list-members" then
+      # Each member, A to Z: how many collections they reach, and how many
+      # items through them, each once -- with + when some of those collections
+      # are not yours to count, or groups may give them more.
+      [$orgs[] as $o
+       | [$o.collections[] | select(.name | holds($collection))] as $cols
+       | ($o.groupList == null and any($cols[]; .groups | length > 0)) as $groupless
+       | $o.members[] | select(matches) as $m
+       | [$cols[] | select(.access[$m.id])] as $reach
+       | ($reach | map({key: .id, value: true}) | from_entries) as $r
+       | {by: [($m | ident | ascii_downcase), ($o.name | ascii_downcase)],
+          admin: ($m.type == 0 or $m.type == 1),
+          row: [($m | ident), $m.name // "", ($m | as_role), $o.name, ($reach | length | tostring),
+                ([$o.items[] | select(any(.collectionIds[]; $r[.] // false))] | length | tostring)
+                + (if $groupless or any($reach[]; .mine | not) then "+" else "" end)]}]
+      | sort_by(.by) as $lines
+      | {columns: ["MEMBER", "NAME", "ROLE", "ORGANISATION", "COLLECTIONS", "ITEMS"],
+         keep: 0, gap: 0, title: $title,
+         rows: [$lines[].row],
+         notes: $nomatch + $skipnotes + $unread + $unseen + $groupnotes + $vaultnotes
+           + (if any($lines[]; .admin)
+              then ["owners and admins are counted by the collections they are given; the Admin Console may let them reach more, as the organisation allows"]
+              else [] end)}
+
+    elif $view == "collections" then
       {columns: ["ORGANISATION", "COLLECTION", "ITEMS", "MEMBER", "NAME", "ROLE", "RIGHT", "VIA"],
        keep: 3, gap: 3,
        rows: [$orgs[] as $o | $o.collections[] | select(.name | holds($collection)) as $c
@@ -746,17 +828,24 @@ rendered=$(printf '%s' "$report" | jq -rs \
 
   # Rendered. Control characters in a name -- a newline, an escape that
   # would reach the terminal -- become spaces.
+  # The lines that go at the top -- the counts of bwu collection list -- go
+  # with the notes for CSV and TSV, which have no place for them.
   | .rows |= map(map(gsub("[[:cntrl:]]"; " ")))
+  | .title = ((.title // []) | map(gsub("[[:cntrl:]]"; " ")))
+  | if $format == "csv" or $format == "tsv" then .notes = .title + .notes | .title = [] else . end
   | . as $t
   | if $format == "json" then
-      {rows: [$t.rows[] | [$t.columns, .] | transpose
-              | map({key: (.[0] | ascii_downcase), value: .[1]}) | from_entries
-              | if .items then .items |= (tonumber? // .) else . end],
-       notes: $t.notes} | tojson
+      ((if ($t.title | length) > 0 then {title: $t.title} else {} end)
+       + {rows: [$t.rows[] | [$t.columns, .] | transpose
+                 | map({key: (.[0] | ascii_downcase), value: .[1]}) | from_entries
+                 | with_entries(if .key == "items" or .key == "members" or .key == "collections"
+                                then .value |= (tonumber? // .) else . end)],
+          notes: $t.notes}) | tojson
     elif $format == "csv" then [$t.columns] + $t.rows | map(@csv) | join("\n")
     elif $format == "tsv" then [$t.columns] + $t.rows | map(@tsv) | join("\n")
     elif $format == "md" then
-      ([$t.columns, ($t.columns | map("---"))] + $t.rows
+      (if ($t.title | length) > 0 then ($t.title | join("\n\n")) + "\n\n" else "" end)
+      + ([$t.columns, ($t.columns | map("---"))] + $t.rows
        | map("| " + (map(gsub("\\|"; "\\|") | if . == "" then " " else . end) | join(" | ")) + " |")
        | join("\n"))
       + (if ($t.notes | length) > 0 then "\n\n" + ($t.notes | map("- " + .) | join("\n")) else "" end)
@@ -776,7 +865,8 @@ rendered=$(printf '%s' "$report" | jq -rs \
            + ([range(0; $row | length) as $c
                | if $prev != null and $c < $t.keep and $row[0:$c + 1] == $prev[0:$c + 1] then "" else $row[$c] end]
               | line)]
-      | [$head, $rule] + . + (if ($t.rows | length) == 0 then ["(nothing matches)"] else [] end)
+      | (if ($t.title | length) > 0 then $t.title + [""] else [] end)
+        + [$head, $rule] + . + (if ($t.rows | length) == 0 then ["(nothing matches)"] else [] end)
       | join("\n")
     end
     + "\n\u001e" + ($t.notes | join("\n"))') ||

@@ -1,0 +1,547 @@
+#!/usr/bin/env bash
+#
+# bw-collection -- `bwu collection`: an organisation's collections
+# reorganised, and who can reach what kept as it was.
+#
+#   bwu collection move "Clients/Deteso" "Archive/Deteso"
+#       # the collection, and every one nested in it, to another place
+#   bwu collection split "Hardware/Purchasing & Shipping" "Hardware/Shipping" [text]
+#       # items picked from the one moved to the other -- made, with the
+#       # same access, when it is not there
+#   bwu collection list [text]          # each collection: its items, members
+#   bwu collection list --members       # each member: what they reach
+#
+# list is bin/bw-access's, which reads who reaches what already, and keeps
+# it: this hands it over, with the view it asks for.
+#
+# Run through bwu, the shell function in shell/bashrc, which unlocks the
+# accounts first and hands this their keys, in BW_KEYS, for its run alone; not
+# by hand.
+#
+# Where a collection is, in Bitwarden, is its name and nothing else: the tree
+# of the web vault is drawn from the slashes in the names. So a collection is
+# moved by renaming it -- and every one nested in it, whose names start with
+# its own. Its id stays, and with it its items and who can reach them: access
+# belongs to a collection, never to the place in the tree, and nested ones
+# never inherit it. Still, a rename sends the collection whole, access
+# included, and what the server makes of access left out is not something to
+# find out on a company's vault. So the access goes along with every rename,
+# as the server had it a moment before, and each collection is read back
+# after: its new name, and its members and groups, each with the same right.
+# One that does not come back the same is sent once more; if it still does
+# not, this stops there.
+#
+# Nested ones are renamed deepest first, the one named last, so that a move cut
+# short -- a failure, Ctrl-C -- is finished by running it again: the one named
+# is still where it was, and the ones already moved are no longer under it.
+# A place that is not there yet -- Archive, for Archive/Deteso -- is made,
+# given to you alone, with Can manage, which reaches nothing: it holds no
+# items, only the tree.
+#
+# split moves items, picked with fzf, from one collection to another. A new
+# one is made with the access of the one the items come from, so the same
+# people reach them, the same way. An item in other collections as well stays
+# in those. Moving them to a collection that is there already changes who
+# reaches them: the plan shows both, and the difference.
+#
+# Before anything changes, the plan is shown and asked about (-y does not
+# ask; -n shows it and stops), and the collections it touches are written, as
+# they are, to a file in ~/.local/state/omarchy-dotfiles/bw-collection/ --
+# names, ids, members' and groups' ids and rights; no secret -- so that what
+# was there can always be put back. After, the vault cache is made anew and
+# bwu access's dropped: both would show the old names.
+
+set -euo pipefail
+
+usage() {
+  local b="" r=""
+  [[ -t 1 ]] && b=$'\e[1m' r=$'\e[0m'
+  cat <<EOF
+${b}bwu collection${r} -- list an organisation's collections and members, and move and split the collections, keeping who can reach what.
+
+${b}Usage${r}
+  bwu collection list [text] [options]
+                   each collection, how many items it holds, and how many
+                   members reach it; text keeps those whose name has it
+  bwu collection list --members [member...] [options]
+                   each member, how many collections they reach, and how
+                   many items through them, each counted once -- both lists
+                   start with how many items each account has in all: in the
+                   organisation, and in My Vault
+  bwu collection move FROM TO [options]
+                   FROM, and every collection nested in it, renamed to TO --
+                   Bitwarden's tree is drawn from the names. Each keeps its id,
+                   its items, and its access, which is sent along and read back.
+                   A place in TO that is not there yet is made, for you alone.
+  bwu collection split FROM TO [text] [options]
+                   items picked from FROM (fzf; Tab marks several, ctrl-a all)
+                   moved to TO. A new TO is made with FROM's access, so the
+                   same people reach them; for a TO that is there, the plan
+                   shows who would gain and who lose them.
+
+${b}Options${r}
+  -n, --dry-run    show the plan, change nothing
+  -y, --yes        go ahead without asking
+      --org TEXT   the organisation whose name has TEXT, when you run several
+  -a, --account NAME
+                   only that account's organisations
+
+${b}Options for list${r}
+      --members    members instead of collections
+      --collection TEXT
+                   with --members: count only what comes through collections
+                   whose name has TEXT
+      --org TEXT, -a NAME
+                   as above; --org leaves My Vault out of the count at the top
+      --no-owners  leave out the group called Owners -- as bwu access does
+      --csv, --tsv, --md, --json, -o FILE, --force
+                   another format, or written to a file -- as bwu access does
+      --update     read the server anew, not what bwu access last kept
+  A count with + after it is at least that: some of what it counts is in
+  collections you are not in, whose items Bitwarden does not give you. ?: not
+  known at all. A note under the list says which.
+
+${b}Examples${r}
+  bwu collection list
+  bwu collection list clients
+  bwu collection list --members
+  bwu collection list --members --no-owners --csv -o members.csv
+  bwu collection move "Clients/Deteso" "Archive/Deteso" -n
+  bwu collection move Misc Company/Misc
+  bwu collection split "Hardware/Purchasing & Shipping" "Hardware/Shipping" dhl
+
+${b}Safety${r}
+  Nothing changes before you say so. The collections touched are written, as
+  they were, to ~/.local/state/omarchy-dotfiles/bw-collection/ first. Each one
+  is read back after: a rename whose access does not come back the same is
+  sent again, and if it still does not, this stops there. A move cut short is
+  finished by running it again.
+EOF
+  exit "${1:-0}"
+}
+
+DOTFILES=$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/.." && pwd)
+# shellcheck source=../lib/bw.sh
+source "$DOTFILES/lib/bw.sh"
+
+die() { echo "bwu collection: $*" >&2; exit 1; }
+say() { echo "$*" >&2; }
+
+# bwu puts --update first, from `bwu --update collection ...`.
+update=false
+if [[ ${1-} == --update ]]; then
+  update=true
+  shift
+fi
+sub=${1-}
+(( $# )) && shift
+case $sub in
+  move|split|list) ;;
+  -h|--help|"") usage 0 ;;
+  *) die "unknown command: $sub -- list, move or split  (bwu collection --help)" ;;
+esac
+
+account="" org="" yes=false dry=false args=()
+value() { (( $2 >= 2 )) || die "$1 takes a value"; }
+
+# list: bin/bw-access's views, with what it takes. The text is a collection's
+# name, or with --members, members, as bwu access takes them.
+if [[ $sub == list ]]; then
+  view=--list-collections pass=() text=()
+  ! $update || pass+=(--update)
+  while (( $# )); do
+    case $1 in
+      --members) view=--list-members; shift ;;
+      -a|--account|--org|--collection|-o|--output)
+        value "$1" $#; pass+=("$1" "$2"); shift 2 ;;
+      --account=*|--org=*|--collection=*|--output=*|--no-owners|--csv|--tsv|--md|--json|--force|--update)
+        pass+=("$1"); shift ;;
+      -h|--help) usage 0 ;;
+      --) shift; text+=("$@"); break ;;
+      -*) die "unknown option for list: $1  (try --help)" ;;
+      *) text+=("$1"); shift ;;
+    esac
+  done
+  if (( ${#text[@]} )); then
+    if [[ $view == --list-members ]]; then
+      pass+=(-- "${text[@]}")
+    else
+      pass+=(--collection "${text[*]}")
+    fi
+  fi
+  exec "$DOTFILES/bin/bw-access" "$view" ${pass[@]+"${pass[@]}"}
+fi
+while (( $# )); do
+  case $1 in
+    -a|--account)  value "$1" $#; account=$2; shift 2 ;;
+    --account=*)   account=${1#*=}; shift ;;
+    --org)         value "$1" $#; org=$2; shift 2 ;;
+    --org=*)       org=${1#*=}; shift ;;
+    -y|--yes)      yes=true; shift ;;
+    -n|--dry-run)  dry=true; shift ;;
+    # bwu passes it on from `bwu --update collection`; this syncs anyway.
+    --update)      shift ;;
+    -h|--help)     usage 0 ;;
+    --)            shift; args+=("$@"); break ;;
+    -*)            die "unknown option: $1  (try --help)" ;;
+    *)             args+=("$1"); shift ;;
+  esac
+done
+
+# A collection's name as Bitwarden draws it: no slash or space at either end,
+# no empty step between slashes.
+clean() {
+  local n=$1
+  while [[ $n == *//* ]]; do n=${n//\/\//\/}; done
+  n=${n#"${n%%[![:space:]/]*}"}
+  n=${n%"${n##*[![:space:]/]}"}
+  printf '%s' "$n"
+}
+case $sub in
+  move)
+    (( ${#args[@]} == 2 )) || die "move takes FROM and TO: bwu collection move \"Clients/Deteso\" \"Archive/Deteso\""
+    from=$(clean "${args[0]}") to=$(clean "${args[1]}") text="" ;;
+  split)
+    (( ${#args[@]} >= 2 )) || die "split takes FROM and TO, and search text if you like: bwu collection split FROM TO [text]"
+    from=$(clean "${args[0]}") to=$(clean "${args[1]}") text="${args[*]:2}" ;;
+esac
+[[ -n $from && -n $to ]] || die "a collection needs a name"
+[[ $from$to != *[[:cntrl:]]* ]] || die "a name cannot hold a control character"
+[[ $from != "$to" ]] || die "FROM and TO are both $from"
+if [[ $sub == move && $to == "$from"/* ]]; then
+  die "$to is inside $from -- a collection cannot be moved into itself"
+fi
+
+for tool in bw jq base64; do
+  command -v "$tool" >/dev/null || die "$tool is not installed"
+done
+[[ $sub != split ]] || command -v fzf >/dev/null || die "fzf is not installed"
+if ! $yes && ! $dry && [[ ! -t 0 ]]; then
+  die "there is no terminal to ask in -- -y goes ahead without asking, -n only shows the plan"
+fi
+
+bw_read_keys
+(( ${#BW_KEY[@]} )) || die "no account is unlocked -- run this as 'bwu collection', which unlocks them first"
+if [[ -n $account ]]; then
+  bw_accounts | grep -qxF -- "$account" || die "there is no account $account -- $(bw_accounts | paste -sd' ')"
+  [[ -n ${BW_KEY[$account]-} ]] || die "$account is locked -- bwu unlocks it"
+  names=("$account")
+else
+  mapfile -t names < <(bw_unlocked)
+fi
+
+err=$(mktemp -p "${XDG_RUNTIME_DIR:-/tmp}" bw-collection.XXXXXX) || die "cannot make a file in ${XDG_RUNTIME_DIR:-/tmp}"
+trap '[[ -z $err || ! -f $err ]] || rm -f -- "$err"' EXIT
+why() { grep -v '^(node:' "$err" | tail -n 1 || true; }
+# bw as the account, what it says on failure kept for why. After a failure,
+# a key that stopped working exits 3, which tells bwu to unlock and run this
+# again -- here, in this shell, not in the subshell bw_read runs in.
+bw_read() { bw_as "$@" 2>"$err"; }
+check_key() { bw_unlocks "$1" || exit 3; }
+
+# The organisation: the one you own or administer -- of every account, or
+# -a's -- whose name has --org's text. Only owners and admins may rename what
+# they are not given, and see who is.
+choices=()
+for name in "${names[@]}"; do
+  orgs=$(bw_read "$name" list organizations) || { check_key "$name"; die "bw could not list $name's organisations ($(why))"; }
+  while IFS=$'\t' read -r oid oname; do
+    choices+=("$name"$'\t'"$oid"$'\t'"$oname")
+  done < <(printf '%s' "$orgs" | jq -r --arg want "${org,,}" '
+             .[] | select(.type == 0 or .type == 1 or .type == 4)
+             | select(.name | ascii_downcase | contains($want)) | [.id, .name] | @tsv')
+done
+(( ${#choices[@]} )) ||
+  die "no organisation you own or administer${org:+ whose name has '$org'} -- only owners and admins can reorganise collections"
+if (( ${#choices[@]} > 1 )); then
+  die "you run several organisations: $(printf '%s\n' "${choices[@]}" | cut -f3 | paste -sd',' | sed 's/,/, /g') -- --org says which"
+fi
+IFS=$'\t' read -r name oid oname <<<"${choices[0]}"
+
+# Everything as the server has it now.
+say "$oname: syncing with the server"
+bw_read "$name" sync >/dev/null || { check_key "$name"; die "$name could not sync with the server ($(why))"; }
+cols=$(bw_read "$name" list org-collections --organizationid "$oid" | jq -c 'map({id, name})') ||
+  { check_key "$name"; die "bw could not list $oname's collections ($(why))"; }
+members=$(bw_read "$name" list org-members --organizationid "$oid" | jq -c 'map({id: (.id | ascii_downcase), email, name})') ||
+  { check_key "$name"; die "bw could not list who is in $oname ($(why))"; }
+me=$(bw_read "$name" status | jq -r '.userEmail // empty | ascii_downcase') || me=""
+
+# A collection by its name: the ids of those of that name, into found --
+# exactly as written, or else with case aside. find_id takes the one, and
+# stops at two: they cannot be told apart, and are not guessed between. Both
+# run in this shell, so that stopping stops this.
+lookup() {
+  found=$(printf '%s' "$cols" | jq -r --arg n "$1" '
+    [.[] | select(.name == $n)] as $exact
+    | (if ($exact | length) > 0 then $exact else [.[] | select((.name | ascii_downcase) == ($n | ascii_downcase))] end)
+    | map(.id) | join(" ")')
+}
+find_id() {
+  lookup "$1"
+  [[ $found != *" "* ]] ||
+    die "$oname has $(wc -w <<<"$found") collections named $1 -- bwu cannot tell them apart; rename all but one in the web vault first"
+  [[ -n $found ]]
+}
+# Names like it, for a name that is not there.
+like() {
+  printf '%s' "$cols" | jq -r --arg n "${1##*/}" '
+    [.[] | .name | select(ascii_downcase | contains($n | ascii_downcase))] | sort | .[0:6] | join(", ")'
+}
+find_id "$from" || {
+  near=$(like "$from")
+  die "$oname has no collection $from${near:+ -- did you mean: $near}"
+}
+from_id=$found
+from=$(printf '%s' "$cols" | jq -r --arg id "$from_id" '.[] | select(.id == $id) | .name')
+
+# A collection's name and access, as the server has it now: its members and
+# groups, each with the three flags its right is made of.
+read_one() {
+  bw_read "$name" get org-collection "$1" --organizationid "$oid" |
+    jq -c '{id, name, externalId,
+            users: [(.users // [])[] | {id: (.id | ascii_downcase), readOnly: (.readOnly // false),
+                                        hidePasswords: (.hidePasswords // false), manage: (.manage // false)}] | sort_by(.id),
+            groups: [(.groups // [])[] | {id: (.id | ascii_downcase), readOnly: (.readOnly // false),
+                                          hidePasswords: (.hidePasswords // false), manage: (.manage // false)}] | sort_by(.id)}'
+}
+# Do two reads of a collection give the same access? Members and groups, by
+# id, each with the same right.
+same_access() { printf '%s\n%s\n' "$1" "$2" | jq -se '.[0].users == .[1].users and .[0].groups == .[1].groups' >/dev/null; }
+# A collection's access, a line each: who, and their right.
+show_access() {
+  printf '%s\n%s\n' "$members" "$1" | jq -rs '
+    def right: if .manage then "Can manage" elif .readOnly then (if .hidePasswords then "Can view except passwords" else "Can view" end)
+               else (if .hidePasswords then "Can edit except passwords" else "Can edit" end) end;
+    (.[0] | map({key: .id, value: (.email // .name // .id)}) | from_entries) as $who
+    | [(.[1].users[] | "\($who[.id] // "member \(.id[0:8])"): \(right)"), (.[1].groups[] | "group \(.id[0:8]): \(right)")]
+    | if length == 0 then "      nobody but owners and admins" else map("      " + .) | join("\n") end'
+}
+# The places TO needs that are not there: its parents, shallowest first.
+missing_parents() {
+  local path="" step rest=$1
+  while [[ $rest == */* ]]; do
+    step=${rest%%/*} rest=${rest#*/}
+    path+=${path:+/}$step
+    lookup "$path"
+    [[ -n $found ]] || printf '%s\n' "$path"
+  done
+}
+
+# The collections touched, as they are, kept before anything changes.
+keep_before() {
+  local dir file
+  dir=${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-dotfiles/bw-collection
+  mkdir -p -- "$dir" && chmod 700 -- "$dir" || die "cannot make $dir"
+  file=$dir/$(date +%Y%m%d-%H%M%S)-$sub.json
+  (umask 077 && printf '%s' "$1" | jq --arg org "$oname" --arg id "$oid" --arg op "$sub" --arg from "$from" --arg to "$to" \
+     '{organisation: $org, organisationId: $id, op: $op, from: $from, to: $to, before: .}' >"$file") ||
+    die "could not write $file"
+  printf '%s' "$file"
+}
+ask() {
+  local reply
+  $yes && return 0
+  read -r -p "$1 [y/N] " reply </dev/tty || return 1
+  [[ $reply == [yY]* ]]
+}
+# A collection made, its request on stdin: its id.
+make_one() {
+  printf '%s' "$1" | base64 -w0 | bw_read "$name" create org-collection --organizationid "$oid" | jq -r '.id // empty'
+}
+# The places TO needs, made: given to you alone, Can manage -- bw's own way
+# for a collection made with no access said.
+make_parents() {
+  local path id
+  for path in "$@"; do
+    id=$(make_one "$(jq -nc --arg o "$oid" --arg n "$path" '{organizationId: $o, name: $n, externalId: null, users: null, groups: null}')") ||
+      { check_key "$name"; die "could not make $path ($(why))"; }
+    [[ -n $id ]] || die "could not make $path -- bw gave no id"
+    cols=$(printf '%s' "$cols" | jq -c --arg id "$id" --arg n "$path" '. + [{id: $id, name: $n}]')
+    say "  made $path, for you alone"
+  done
+}
+# Once something changed: the caches, which hold the old names, made anew or
+# dropped.
+caches() {
+  bw_read "$name" sync >/dev/null || true
+  rm -f -- "$BW_ACCESS_CACHE"
+  "$DOTFILES/bin/bw-vault" update >/dev/null 2>&1 || say "could not cache the vaults anew -- bwu update does it"
+}
+
+if [[ $sub == move ]]; then
+  # FROM and everything nested in it, deepest first, each with its new name.
+  plan=$(printf '%s' "$cols" | jq -c --arg f "$from" --arg t "$to" '
+    [.[] | select(.name == $f or (.name | startswith($f + "/")))
+     | {id, name, new: ($t + .name[($f | length):])}]
+    | sort_by(-(.name | split("/") | length), .name)')
+  clash=$(printf '%s\n%s\n' "$cols" "$plan" | jq -rs '
+    (.[1] | map(.id)) as $moving
+    | [.[0][] | select(.id as $i | $moving | index($i) | not) | .name] as $staying
+    | [.[1][] | .new | select(. as $n | $staying | index($n))] | join(", ")')
+  [[ -z $clash ]] || die "$oname has $clash already -- a second collection of a name cannot be told apart from the first"
+  mapfile -t parents < <(missing_parents "$to")
+
+  n=$(printf '%s' "$plan" | jq length)
+  say ""
+  say "$oname: $n collection$( (( n == 1 )) || echo s) to move"
+  printf '%s' "$plan" | jq -r 'sort_by(.name)[] | "  \(.name)\n    -> \(.new)"' >&2
+  for p in "${parents[@]}"; do say "  $p is not there: made, for you alone, Can manage -- it holds no items"; done
+  say ""
+  say "Each keeps its id, its items and its access -- sent along with the new name, and read back after."
+  if $dry; then say "-n: nothing changed"; exit 0; fi
+  ask "Move?" || { say "nothing changed"; exit 0; }
+
+  before=""
+  while IFS= read -r id; do
+    one=$(read_one "$id") || { check_key "$name"; die "could not read $(printf '%s' "$plan" | jq -r --arg i "$id" '.[] | select(.id == $i) | .name') ($(why)) -- nothing changed"; }
+    before+=$one$'\n'
+  done < <(printf '%s' "$plan" | jq -r '.[].id')
+  kept=$(keep_before "$(printf '%s' "$before" | jq -sc .)") || exit 1
+  say "as it was: $kept"
+
+  make_parents "${parents[@]}"
+  done_n=0
+  while IFS=$'\t' read -r id old new; do
+    now=$(read_one "$id") || { check_key "$name"; die "could not read $old ($(why)) -- $done_n moved; run this again to finish"; }
+    req=$(printf '%s' "$now" | jq -c --arg o "$oid" --arg n "$new" '{organizationId: $o, name: $n, externalId, users, groups}')
+    ok=false
+    for attempt in 1 2; do
+      if printf '%s' "$req" | base64 -w0 | bw_read "$name" edit org-collection "$id" --organizationid "$oid" >/dev/null; then
+        after=$(read_one "$id") || after='{}'
+        if [[ $(printf '%s' "$after" | jq -r '.name // empty') == "$new" ]] && same_access "$now" "$after"; then
+          ok=true
+          break
+        fi
+        (( attempt == 2 )) || say "  $new did not come back as it was sent -- sending it again"
+      else
+        check_key "$name"
+        say "  bw would not rename $old ($(why))"
+        break
+      fi
+    done
+    if ! $ok; then
+      # Put back as it was -- its name and access -- and say whether that
+      # took; either way, what it had, so it can be set by hand.
+      say "  $new did not come back as it was sent -- putting it back as it was"
+      back=$(printf '%s' "$now" | jq -c --arg o "$oid" '{organizationId: $o, name, externalId, users, groups}')
+      if printf '%s' "$back" | base64 -w0 | bw_read "$name" edit org-collection "$id" --organizationid "$oid" >/dev/null &&
+         after=$(read_one "$id") && [[ $(printf '%s' "$after" | jq -r '.name // empty') == "$old" ]] && same_access "$now" "$after"; then
+        say "  $old is back as it was"
+      else
+        say "  $old could not be put back: it is $(printf '%s' "${after-}" | jq -r '.name // "unreadable"' 2>/dev/null || echo unreadable) now. It had, and should get again in the web vault:"
+        show_access "$now" >&2
+      fi
+      say "  everything touched, as it was before: $kept"
+      die "$done_n of $n moved, and stopped -- once $old is right, run this again to finish"
+    fi
+    done_n=$(( done_n + 1 ))
+    say "  moved $old -> $new, access the same"
+  done < <(printf '%s' "$plan" | jq -r '.[] | [.id, .name, .new] | @tsv')
+  caches
+  say "done: $done_n moved"
+  exit 0
+fi
+
+# split: the items picked from FROM, moved to TO.
+#
+# The items in one collection. bw's filters are or'ed, not and'ed: `list items
+# --organizationid O --collectionid C` gives every item in O (bw 2026.2.0,
+# listCiphers), so the collection alone is asked for -- and each item kept
+# only if it says it is in C, should bw ever widen that too.
+in_collection() {
+  bw_read "$name" list items --collectionid "$1" |
+    jq -c --arg c "$1" 'map(select((.collectionIds // []) | index($c)))'
+}
+items=$(in_collection "$from_id" |
+        jq -c 'map({id, name, type, user: (.login.username // ""), collectionIds: (.collectionIds // [])})') ||
+  { check_key "$name"; die "bw could not list the items in $from ($(why))"; }
+[[ $(printf '%s' "$items" | jq length) -gt 0 ]] || die "$from holds no items you can see"
+to_id=""
+if find_id "$to"; then
+  to_id=$found
+  to=$(printf '%s' "$cols" | jq -r --arg id "$to_id" '.[] | select(.id == $id) | .name')
+  [[ $to_id != "$from_id" ]] || die "$from and $to are the same collection"
+fi
+
+fzf_opts=(--multi --delimiter=$'\t' --with-nth=2.. --bind ctrl-a:select-all
+          --header "items to move from $from to $to -- Tab marks several, ctrl-a all")
+[[ -z $text ]] || fzf_opts+=(--query "$text" --select-1 --exit-0)
+mapfile -t picked < <(printf '%s' "$items" |
+  jq -r '.[] | [.id, .name, (if .user != "" then .user else ({"1": "login", "2": "note", "3": "card", "4": "identity", "5": "SSH key"}[.type | tostring] // "") end)] | @tsv' |
+  fzf "${fzf_opts[@]}" | cut -f1)
+(( ${#picked[@]} )) || { say "nothing picked: nothing changed"; exit 0; }
+ids=$(printf '%s\n' "${picked[@]}" | jq -R . | jq -sc .)
+
+src=$(read_one "$from_id") || { check_key "$name"; die "could not read $from ($(why))"; }
+mapfile -t parents < <([[ -n $to_id ]] || missing_parents "$to")
+say ""
+say "$oname: ${#picked[@]} item$( (( ${#picked[@]} == 1 )) || echo s) to move from $from to $to"
+printf '%s\n%s\n' "$items" "$ids" | jq -rs '.[1] as $p | .[0][] | select(.id as $i | $p | index($i)) | "  \(.name)"' >&2
+if [[ -z $to_id ]]; then
+  for p in "${parents[@]}"; do say "  $p is not there: made, for you alone, Can manage -- it holds no items"; done
+  say "$to is not there: made, with the access of $from --"
+  show_access "$src" >&2
+  say "so the same people reach these items, the same way."
+else
+  dst=$(read_one "$to_id") || { check_key "$name"; die "could not read $to ($(why))"; }
+  if same_access "$src" "$dst"; then
+    say "$to has the access $from has: the same people reach these items, the same way."
+  else
+    say "$to's access is not $from's -- who reaches these items changes:"
+    say "    now, through $from:"
+    show_access "$src" >&2
+    say "    after, through $to:"
+    show_access "$dst" >&2
+  fi
+fi
+other=$(printf '%s\n%s\n' "$items" "$ids" | jq -rs --arg f "$from_id" '
+  .[1] as $p | [.[0][] | select(.id as $i | $p | index($i)) | select(.collectionIds | map(select(. != $f)) | length > 0)] | length')
+(( other == 0 )) || say "$other of them are in other collections too, and stay there."
+say ""
+if $dry; then say "-n: nothing changed"; exit 0; fi
+ask "Move them?" || { say "nothing changed"; exit 0; }
+
+snapshot=$(printf '%s\n%s\n%s\n' "$src" "${dst-null}" "$(printf '%s\n%s\n' "$items" "$ids" | jq -cs '.[1] as $p | [.[0][] | select(.id as $i | $p | index($i))]')" |
+           jq -sc '{collections: [.[0], .[1]] | map(select(.)), items: .[2]}')
+kept=$(keep_before "$snapshot") || exit 1
+say "as it was: $kept"
+
+if [[ -z $to_id ]]; then
+  make_parents "${parents[@]}"
+  to_id=$(make_one "$(printf '%s' "$src" | jq -c --arg o "$oid" --arg n "$to" '{organizationId: $o, name: $n, externalId: null, users, groups}')") ||
+    { check_key "$name"; die "could not make $to ($(why)) -- nothing moved"; }
+  [[ -n $to_id ]] || die "could not make $to -- bw gave no id; nothing moved"
+  made=$(read_one "$to_id") || { check_key "$name"; die "could not read $to back ($(why)) -- nothing moved"; }
+  if ! same_access "$src" "$made"; then
+    say "  $to came back with access other than $from's:"
+    show_access "$made" >&2
+    die "nothing moved -- set $to's access in the web vault, or delete it, and run this again"
+  fi
+  say "  made $to, with $from's access"
+fi
+
+moved=0
+for id in "${picked[@]}"; do
+  set_to=$(printf '%s' "$items" | jq -c --arg i "$id" --arg f "$from_id" --arg t "$to_id" '
+    .[] | select(.id == $i) | .collectionIds | map(select(. != $f)) + [$t] | unique')
+  label=$(printf '%s' "$items" | jq -r --arg i "$id" '.[] | select(.id == $i) | .name')
+  if ! printf '%s' "$set_to" | base64 -w0 | bw_read "$name" edit item-collections "$id" --organizationid "$oid" >/dev/null; then
+    check_key "$name"
+    say "  bw would not move $label ($(why))"
+    die "$moved of ${#picked[@]} moved -- the rest are still in $from; $kept has them as they were"
+  fi
+  moved=$(( moved + 1 ))
+done
+
+# Read back: every item picked is in TO, and none is left in FROM.
+bw_read "$name" sync >/dev/null || { check_key "$name"; die "could not sync to check -- $moved moved"; }
+in_to=$(in_collection "$to_id" | jq -c 'map(.id)') || in_to='[]'
+in_from=$(in_collection "$from_id" | jq -c 'map(.id)') || in_from='[]'
+missing=$(printf '%s\n%s\n' "$ids" "$in_to" | jq -rs '[.[0][] as $i | select(.[1] | index($i) | not)] | length')
+left=$(printf '%s\n%s\n' "$ids" "$in_from" | jq -rs '[.[0][] as $i | select(.[1] | index($i))] | length')
+caches
+if (( missing > 0 || left > 0 )); then
+  die "$moved sent, but read back $missing are not in $to and $left still in $from -- $kept has them as they were"
+fi
+say "done: $moved moved to $to, and read back there"

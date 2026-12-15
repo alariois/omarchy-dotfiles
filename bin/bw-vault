@@ -89,6 +89,12 @@ ${b}Usage${r}
   bwu access [options] [member...]
                             who in an organisation can reach what, with which
                             rights, as a table or CSV -- bwu access --help
+  bwu collection list [--members]
+                            the collections, or the members, and how many
+                            items each holds or reaches
+  bwu collection move FROM TO | split FROM TO [text]
+                            move or split collections, keeping who reaches
+                            what -- bwu collection --help
   bwu update                sync with the server, cache the vaults anew
   bwu --update get ...      the same, then pick
   bwu login NAME EMAIL      add an account by that name, and log in to it

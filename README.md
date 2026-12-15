@@ -304,6 +304,13 @@ bwu access --members    # everyone, A to Z, and the collections they are given
 bwu access --no-owners  # any of these without the group Owners' members
 bwu access --matrix     # collections down, members across
 bwu access -o x.csv     # any of these written out: .csv .tsv .md .json
+bwu collection list     # each collection, how many items and members it has
+bwu collection list --members
+                        # each member, how many collections and items they reach
+bwu collection move "Clients/Deteso" "Archive/Deteso"
+                        # a collection and all nested in it, moved
+bwu collection split FROM TO [text]
+                        # picked items moved to TO, made with FROM's access
 bwu update              # sync with the server, and cache the vaults anew
 bwu --update get        # the same, then pick
 bwu login NAME EMAIL    # add an account
@@ -426,12 +433,49 @@ through the Admin Console is a setting of the organisation's that bw does not
 show either; they are listed with what they are given, like anyone, their
 role beside them.
 
+`bwu collection list` lists an organisation's collections, each with how
+many items it holds and how many members reach it; `--members` lists the
+members, each with how many collections they reach and how many items
+through them, an item in several collections counted once. Both start with
+how many items each account has in all -- in the organisation, and in My
+Vault. Collections you are not in are not yours to look into, so their items
+cannot be counted: `?` where a count would be, and `+` after one that is at
+least that. Both are `bwu access` views, from the same cache, and take its
+`--no-owners`, formats and `-o`.
+
+`bwu collection move` and `split` reorganise an organisation's collections
+without changing who reaches what. Where a collection sits in Bitwarden's tree is its
+name and nothing else -- the slashes in it -- so `move FROM TO` renames FROM
+and every collection nested in it: `Clients/Deteso` to `Archive/Deteso`
+takes `Clients/Deteso/Private` to `Archive/Deteso/Private`. Each keeps its
+id, its items and its access, which never came from the tree: nested
+collections inherit nothing. A rename sends the collection whole, so its
+access, as the server has it a moment before, goes along, and each is read
+back after -- its new name, and every member and group with the same right.
+One that does not come back so is sent again; if it still does not, it is
+put back as it was, and the move stops there, saying what it had. Nested ones
+go deepest first, so a move cut short is finished by running it again. A
+place that is not there yet, `Archive` here, is made for you alone: it holds
+no items, only the tree.
+
+`split FROM TO [text]` moves items, picked with fzf -- Tab marks, ctrl-a all
+-- from FROM to TO. A TO that is not there is made with FROM's access, so the
+same people reach them, the same way; for one that is, the plan shows who
+reaches them now and who would after. An item in other collections as well
+stays in those. Both show the plan and ask first (`-y` does not, `-n` only
+shows it), write the collections they touch, as they are, to
+`~/.local/state/omarchy-dotfiles/bw-collection/` -- names, ids, members' and
+groups' ids and rights, no secret -- and need an owner or admin. After, the
+vault cache is made anew and `bwu access`'s dropped.
+
 Tab completes the commands and their options -- for a word that starts with
 `-`, or none yet -- and the values that go where the cursor is: the accounts'
 names after `-a`, `--from` and `--to`; item names for the search text of
 `get`, `put`, `add` and `move` (`bwu get git<Tab>`); for `access`, members'
 emails (`bwu access mih<Tab>`) and the names of organisations, collections and
-items after `--org`, `--collection` and `--item`; and after `-f` what goes
+items after `--org`, `--collection` and `--item`; for `collection`, `list`,
+`move` and `split`, then the names of collections -- for `list --members`,
+members' emails; and after `-f` what goes
 there: the vaults' file names for `get -f` and the name after `put -f`'s file,
 and files here for what `put` and `add` upload and where `get` saves. Names
 are matched from their start, case aside, and quoted for the line. They come

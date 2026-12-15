@@ -1,7 +1,7 @@
-# Bitwarden accounts: what bin/bw-session, bin/bw-vault, bin/bw-move and
-# bin/bw-access share.
+# Bitwarden accounts: what bin/bw-session, bin/bw-vault, bin/bw-move,
+# bin/bw-access and bin/bw-collection share.
 #
-# Sourced by those four. The caller sets DOTFILES.
+# Sourced by those five. The caller sets DOTFILES.
 #
 # bw holds one login per data directory (BITWARDENCLI_APPDATA_DIR), so every
 # account bwu knows is a directory of its own in BW_ACCOUNTS, named after the

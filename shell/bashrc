@@ -160,11 +160,15 @@ complete -F __cloud_complete_az az-select
 # every account's vault and prints or copies its secret; `bwu put -f` replaces
 # an item's attached file and `bwu add -f` attaches new ones; `bwu move` moves
 # an item, or a whole collection, to another account (bin/bw-move); `bwu
-# access` shows who in an organisation can reach what (bin/bw-access); `bwu
+# access` shows who in an organisation can reach what (bin/bw-access), and
+# `bwu collection` lists its collections and members with how many items
+# each holds or reaches, and moves and splits the collections, keeping who
+# reaches what (bin/bw-collection); `bwu
 # update` syncs and caches the vaults anew (bin/bw-vault; bwu --help); `bwu
 # login` adds an account. The session keys and the cache's key are a plain
 # shell variable, never exported: these functions hand it to bw-vault,
-# bw-move and bw-access, and the one key to bw, for their run alone, so no
+# bw-move, bw-access and bw-collection, and the one key to bw, for their run
+# alone, so no
 # other program run here inherits them. `bwu lock` locks every account for
 # every terminal, `bw lock` the one in bw's own directory, and either deletes
 # the cache.
@@ -178,13 +182,14 @@ bwu() {
   case $sub in
     "")
       if $update; then __bwu_run bw-vault update; else __bwu_unlock; fi ;;
-    get|put|add|update|move|access)
+    get|put|add|update|move|access|collection)
       shift
       # Help needs no vault.
       if [[ " $* " == *" -h "* || " $* " == *" --help "* ]]; then
         case $sub in
           move)   command bw-move --help ;;
           access) command bw-access --help ;;
+          collection) command bw-collection --help ;;
           *)      command bw-vault "$sub" --help ;;
         esac
         return
@@ -195,6 +200,7 @@ bwu() {
       case $sub in
         move)   __bwu_run bw-move "$@" ;;
         access) __bwu_run bw-access "$@" ;;
+        collection) __bwu_run bw-collection "$@" ;;
         *)      __bwu_run bw-vault "$sub" "$@" ;;
       esac ;;
     login)
@@ -208,7 +214,7 @@ bwu() {
     -h|--help)
       command bw-vault --help ;;
     *)
-      echo "bwu: unknown command '$sub' -- bwu, bwu get, put, add, move, access, update, login or lock (bwu --help)" >&2
+      echo "bwu: unknown command '$sub' -- bwu, bwu get, put, add, move, access, collection, update, login or lock (bwu --help)" >&2
       return 2 ;;
   esac
 }
@@ -248,6 +254,8 @@ __bwu_run() {
 #   - for access, members' emails for its members, and the organisations',
 #     collections' and items' names after --org, --collection and --item
 #     (bw-access --complete); files after -o;
+#   - for collection, list, move or split, then collections' names -- or for
+#     list --members, members' emails -- from bw-access --complete too;
 #   - after -f what goes there: the vaults' file names for get -f's first
 #     name and put -f's second (bw-vault files), and files here for the rest
 #     -- what put and add upload, and where get saves.
@@ -289,7 +297,51 @@ __bwu_complete() {
     fi
   done
   if [[ -z $sub ]]; then
-    mapfile -t COMPREPLY < <(compgen -W 'get put add move access update login lock --update --help' -- "$cur")
+    mapfile -t COMPREPLY < <(compgen -W 'get put add move access collection update login lock --update --help' -- "$cur")
+    return
+  fi
+  # collection: list, move or split; then for move and split the collections'
+  # names, for FROM and TO, and for list a collection's name -- or with
+  # --members, members' emails.
+  if [[ $sub == collection ]]; then
+    local verb="" n=0 members=false
+    for (( i = 2; i < COMP_CWORD; i++ )); do
+      word=${COMP_WORDS[i]}
+      case $word in
+        -a|--account|--org|--collection|-o|--output) (( i++ )) ;;
+        --members) members=true ;;
+        -*) ;;
+        *) if [[ -z $verb ]]; then verb=$word; else (( n++ )); fi ;;
+      esac
+    done
+    case $prev in
+      -a|--account) mapfile -t COMPREPLY < <(compgen -W "$(command bw-vault accounts 2>/dev/null)" -- "$cur"); return ;;
+      --org) __bwu_names < <(BW_KEYS=${__bw_keys-} command bw-access --complete orgs 2>/dev/null); return ;;
+      --collection)
+        [[ $verb != list ]] || __bwu_names < <(BW_KEYS=${__bw_keys-} command bw-access --complete collections 2>/dev/null)
+        return ;;
+      -o|--output)
+        [[ $verb != list ]] || compopt -o default
+        return ;;
+    esac
+    if [[ $cur == -* ]]; then
+      if [[ $verb == list ]]; then
+        word='--members --collection --org -a --account --no-owners --csv --tsv --md --json -o --output --force --update --help'
+      else
+        word='-n --dry-run -y --yes --org -a --account --help'
+      fi
+      mapfile -t COMPREPLY < <(compgen -W "$word" -- "$cur")
+    elif [[ -z $verb ]]; then
+      mapfile -t COMPREPLY < <(compgen -W 'list move split' -- "$cur")
+    elif [[ $verb == list ]]; then
+      if $members; then
+        __bwu_names < <(BW_KEYS=${__bw_keys-} command bw-access --complete members 2>/dev/null)
+      else
+        __bwu_names < <(BW_KEYS=${__bw_keys-} command bw-access --complete collections 2>/dev/null)
+      fi
+    elif (( n < 2 )); then
+      __bwu_names < <(BW_KEYS=${__bw_keys-} command bw-access --complete collections 2>/dev/null)
+    fi
     return
   fi
   if (( after < 0 )); then
