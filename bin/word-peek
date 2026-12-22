@@ -1,0 +1,402 @@
+#!/usr/bin/env bash
+#
+# word-peek -- ask for a word, then look it up in a floating window.
+#
+#   word-peek --en              # ask for an English word, then look it up
+#   word-peek --et              # the same for an Estonian word
+#   word-peek --en malicious    # look this one up, without asking
+#
+# In the window: q closes it, and p says the page's English word -- the word
+# itself for --en, its translation for --et.
+#
+# Bound to SUPER + ALT + D (--en) and SUPER + ALT + SHIFT + D (--et) in
+# hypr/bindings.lua. With no word given it asks for one in Omarchy's own text
+# popup -- the one SUPER + SHIFT + I names its file in -- and Enter starts the
+# lookup; Escape, or Enter on an empty field, is never mind. Then it opens a
+# terminal with --app-id=word-peek, which the window rule there floats on the
+# scratchpad, and runs itself in it with the word.
+#
+# A popup to type into rather than the clipboard: what is to be looked up is
+# often not what was copied last, and a word that is on the clipboard is one
+# Ctrl+V away in the popup anyway.
+#
+# The lookup itself is `word`, which renders the page; in the window this
+# shows progress while the sources answer, then the page in the pager, as
+# leave-peek shows its table. q closes it.
+#
+# The scratchpad is the point. A lookup takes about a second when the web
+# has the word, and closer to ten when Claude has to fill a gap -- so the
+# window can be put away with SUPER + S while it works. Whether or not it has
+# been put away, the page waits there, and if the window is not in front when
+# the page is ready a notification says so; clicking it brings the window
+# back.
+
+set -uo pipefail
+
+die() { echo "word-peek: $*" >&2; exit 1; }
+
+# Help is the header block above, as in msg-peek: one copy, read by both the
+# reader of the source and the reader of --help.
+usage() {
+  awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
+  exit "${1:-0}"
+}
+
+lang= words=() say=0
+while (($#)); do
+  case $1 in
+    --en|--et) lang=${1#--} ;;
+    --say)     say=1 ;;
+    -h|--help) usage 0 ;;
+    --)        shift; words+=("$@"); break ;;   # so "-ism" can be looked up
+    -*)        die "unknown argument: $1  (try --help)" ;;
+    *)         words+=("$1") ;;
+  esac
+  shift
+done
+
+# Each lookup window keeps its files in a directory named for its terminal:
+# the lookup inside the window and the p key's player are both children of
+# that terminal, so $PPID is the one thing they share without being told.
+# XDG_RUNTIME_DIR is the user's own 0700 tmpfs, so a predictable name there
+# is safe.
+dir=${XDG_RUNTIME_DIR:-/tmp}/word-peek.$PPID
+
+# --say: what the window's p key runs -- foot runs it, bound in the launch
+# below -- to say the page's English word. foot pipes the screen's text into
+# it; that is drained and ignored, since the word is in the meta file word
+# wrote, not necessarily anywhere on screen once the page is scrolled.
+#
+# The candidates are tried in word's order -- Oxford's recording of the
+# word, then speech synthesis, which also says phrases -- and mpv moves on
+# from one that is not there in a fraction of a second. --no-config so an mpv.conf set up for
+# watching video cannot open a window for a sound.
+if ((say)); then
+  cat >/dev/null &
+  meta=$dir/meta.json
+  if [[ ! -s $meta ]]; then
+    notify-send --app-name="Word lookup" "Nothing to say yet" \
+      "The lookup has not finished." 2>/dev/null
+    exit 0
+  fi
+  mapfile -t urls < <(jq -r '.en_audio[]?' "$meta")
+  for url in "${urls[@]}"; do
+    mpv --no-config --no-video --really-quiet --no-terminal "$url" && exit 0
+  done
+  # The -- is for the word, which a dictionary service may have supplied: one
+  # that starts with --hint= would otherwise be read as an option.
+  notify-send --app-name="Word lookup" -- "Could not play the pronunciation" \
+    "$(jq -r '.en // "No English word on this page."' "$meta")" 2>/dev/null
+  exit 0
+fi
+
+[[ -n $lang ]] || die "say which language the word is in: --en or --et"
+
+case $lang in
+  en) name=English prompt="English word" title=Word ;;
+  et) name=Estonian prompt="Eesti sõna" title=Sõna ;;
+esac
+
+# No word: ask, then open the window and hand the word to a second run of
+# this script inside it. The asking happens here, before any window exists,
+# so Escape leaves nothing behind to close. The word travels as an argument,
+# after --, so whatever was typed reaches word as one plain string with
+# nothing in between to interpret it.
+#
+# foot directly rather than xdg-terminal-exec, which can pass nothing but an
+# app-id and a title, because the p key is bound in this terminal alone. A
+# key the pager handled would have to go through less's "!" command, and less
+# leaves the page for the shell, echoes the command and waits for "press
+# RETURN" every time. foot's pipe-visible binding runs the player in the
+# background and the page never notices. p is otherwise less's "go to a
+# percentage", which a one-page lookup has no use for -- though it does mean
+# a search typed after / cannot contain a p. WORD_PEEK_SAY tells the run
+# inside the window to say so in the pager's prompt. Without foot the window
+# opens as before, with no p key.
+if ((${#words[@]} == 0)); then
+  # Ctrl+W deletes the previous word in the popup, as it does in a shell.
+  # Omarchy's text fields know Backspace, Ctrl+Backspace (a word) and Ctrl+U
+  # (everything) -- Commons/Util.qml, shared by every menu and filter, and
+  # not ours to edit. So while this popup is up, and only then, Hyprland
+  # turns Ctrl+W into Ctrl+Backspace for whatever has the keyboard, which is
+  # the popup. Sent as a key press and release a moment apart, the way
+  # Omarchy's own SUPER + C sends its chord, since a single send_shortcut can
+  # leave the key stuck. Repeating, so holding it eats words like Backspace
+  # eats letters.
+  #
+  # Nothing else on this machine binds Ctrl+W at the Hyprland level, so the
+  # unbind takes nothing away; it must happen, though, or Ctrl+W would stop
+  # closing browser tabs and deleting words in terminals everywhere. Hence
+  # the traps until it is done, and the unbind before the exec below, which
+  # would otherwise take the EXIT trap with it.
+  hyprctl eval 'hl.bind("CTRL + W", function()
+    hl.dispatch(hl.dsp.send_key_state({ mods = "CTRL", key = "BackSpace", state = "down" }))
+    hl.timer(function()
+      hl.dispatch(hl.dsp.send_key_state({ mods = "CTRL", key = "BackSpace", state = "up" }))
+    end, { timeout = 50, type = "oneshot" })
+  end, { repeating = true, description = "Delete word in the word lookup popup" })' >/dev/null 2>&1
+  ctrl_w_off() { hyprctl eval 'hl.unbind("CTRL + W")' >/dev/null 2>&1; }
+  trap ctrl_w_off EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  text=$(omarchy-menu-input "$prompt" --width 440)
+  asked=$?
+  ctrl_w_off
+  trap - EXIT HUP INT TERM
+  ((asked == 0)) || exit 0
+  [[ -n ${text//[[:space:]]/} ]] || exit 0
+  if command -v foot >/dev/null; then
+    exec setsid uwsm-app -- env WORD_PEEK_SAY=1 foot --app-id=word-peek --title="$title" \
+      -o "key-bindings.pipe-visible=[$0 --say] p" "$0" "--$lang" -- "$text"
+  fi
+  exec setsid uwsm-app -- xdg-terminal-exec --app-id=word-peek --title="$title" \
+    -e "$0" "--$lang" -- "$text"
+fi
+
+# The message stays on screen until a key is pressed: in a window that closes
+# with the process, an error that is printed and exited on is never read.
+fail() {
+  printf '\n  %s\n\n  Press any key to close.' "$*"
+  read -rsn1
+  exit 1
+}
+
+# This window's own address, found by the terminal's pid -- this script's
+# parent -- rather than by asking which window is active, which may already be
+# another one. Waited for, up to a second: the terminal can start this script
+# before Hyprland has mapped its window, and then there is none to find yet.
+# Not found means no focusing at all, since guessing could focus the wrong
+# window; the lookup itself does not need it.
+self=
+for _ in {1..20}; do
+  self=$(hyprctl clients -j 2>/dev/null |
+    jq -r --argjson pid "$PPID" 'map(select(.pid == $pid and .class == "word-peek")) | .[0].address // empty')
+  [[ -n $self ]] && break
+  sleep 0.05
+done
+
+# Bring the scratchpad up on the monitor in front, and this window to the
+# keyboard there -- the keys pressed next (j, k, q) belong here. The window
+# rule places the window silently and leaves the showing to this, because a
+# rule that shows the scratchpad itself did not do so reliably, and would race
+# the check below: seen hidden, shown by the rule, then toggled away again.
+#
+# toggle_special is the only dispatcher there is, so it runs only when the
+# focused monitor is not showing the scratchpad already. Also what the
+# notification's Show button runs, after the scratchpad may have been put away.
+show_self() {
+  local shown
+  shown=$(hyprctl monitors -j 2>/dev/null | jq -r '.[] | select(.focused) | .specialWorkspace.name')
+  if [[ $shown != special:scratchpad ]]; then
+    hyprctl dispatch 'hl.dsp.workspace.toggle_special("scratchpad")' >/dev/null 2>&1
+  fi
+  if [[ -n $self ]]; then
+    hyprctl dispatch "hl.dsp.focus({ window = \"address:$self\" })" >/dev/null 2>&1
+  fi
+}
+show_self
+
+# word itself trims quotes, punctuation and stray newlines from whatever was
+# pasted, and refuses a whole sentence, so none of that is repeated here.
+text=${words[*]}
+clear
+# Control characters out of the line shown, since the text may be pasted.
+shown=$(printf '%s' "${text//[[:cntrl:]]/ }" | tr -s '[:space:]' ' ' | cut -c1-60)
+printf '\n  Looking up “%s” (%s)…\n\n' "$shown" "$name"
+
+# $dir, named above, removed on the way out as msg-peek does with mail. One
+# left behind by a terminal that died with this pid is cleared first. Not
+# exec'd into less, so the trap is still there to run when the window closes.
+rm -rf "${dir:?}"
+mkdir -m 700 "$dir" || exit 1
+
+# Keep what was copied out of this window once the window is gone. On
+# Wayland the clipboard is served by the program that copied, not stored by
+# the compositor, so text copied here with SUPER + C belongs to this window's
+# terminal -- and nothing on this machine (no wl-clip-persist, no cliphist)
+# takes it over when that terminal exits. Copy, press q, paste elsewhere:
+# "Nothing is copied". An ordinary terminal stays open, which is why SUPER + C
+# looked fine everywhere but here.
+#
+# So on the way out, text the clipboard gained while this window was open is
+# handed to wl-copy, detached with setsid so it outlives the terminal, and
+# serves it from then on. Compared with what was there at the start, so a
+# clipboard some other app owns is left alone -- re-copying it would flatten
+# a browser's rich copy to plain text. timeout guards each read: the owner
+# answering is a program, and this runs while the terminal is closing.
+#
+# A copy marked sensitive -- a password from bw-vault or a password manager,
+# copied while this window was open -- is left alone as well. Copied again it
+# would lose the mark, and Omarchy's clipboard history would keep it. The text
+# goes in on stdin, because arguments can be read in the process list; the
+# type is given because wl-copy guesses one for stdin, and would call some
+# text a script or JSON.
+clip_text() { timeout 1 wl-paste --no-newline --type text 2>/dev/null; }
+# Both sides hashed from the same $(...), which drops trailing newlines, so
+# an unchanged clipboard always compares equal.
+clip_hash() { printf '%s' "$1" | sha256sum; }
+clip_start=$(clip_hash "$(clip_text)")
+keep_clipboard() {
+  local now types
+  now=$(clip_text) || return
+  [[ -n $now && $(clip_hash "$now") != "$clip_start" ]] || return
+  types=$(timeout 1 wl-paste --list-types 2>/dev/null) || return
+  ! grep -qx 'x-kde-passwordManagerHint' <<<"$types" || return
+  printf '%s' "$now" | setsid -f wl-copy --type text/plain >/dev/null 2>&1
+}
+
+# The picture window, if one was opened, closes with this one.
+close_picture() {
+  [[ -s $dir/picture.pid ]] && kill "$(<"$dir/picture.pid")" 2>/dev/null
+}
+
+trap 'keep_clipboard; close_picture; rm -rf "${dir:?}"' EXIT
+# Closing the window (SUPER + W) hangs up on this shell, and a hangup that
+# is not trapped kills it without running the EXIT trap -- a test run left
+# its directory behind exactly that way. Turning the signals into an exit
+# runs the trap.
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+
+# word's progress lines go to stderr, which is this terminal, so they appear
+# as each source answers; the page goes to the file. Rendered for this
+# window's width, since word cannot ask a file how wide the terminal is; two
+# columns short so a line never lands exactly on the edge.
+cols=$(stty size </dev/tty 2>/dev/null | cut -d' ' -f2)
+[[ $cols =~ ^[0-9]+$ ]] || cols=80
+page=$dir/page
+# --choose: an Estonian word with several meanings asks, in this window,
+# which one is meant -- laager is a camp, a bearing and a beer -- so the
+# English side explains the right one. Enter keeps them all.
+word "--$lang" --choose --format terminal --width $((cols - 2)) --meta "$dir/meta.json" \
+  -- "$text" >"$page"
+status=$?
+if [[ ! -s $page ]]; then
+  fail "The lookup failed (word exited with $status). The lines above say why."
+fi
+
+# The page's first line is its title, "malicious ⇄ pahatahtlik"; without its
+# colour codes it is the notification's body.
+title=$(head -n1 "$page" | sed 's/\x1b\[[0-9;]*m//g')
+
+# Tell the user the page is ready, but only if they have moved away from it.
+# In the background so the pager opens now; --wait keeps notify-send alive to
+# report a click on the action, which then brings the scratchpad and this
+# window back the same way the start did. The -- is for the title, whose word
+# can come from a dictionary service: one that starts with --hint= would
+# otherwise be read as an option.
+active=$(hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty')
+if [[ -z $self || $active != "$self" ]]; then
+  (
+    action=$(notify-send --app-name="Word lookup" --wait --action=show="Show" -- \
+      "Word lookup ready" "$title" 2>/dev/null)
+    [[ $action == show ]] && show_self
+  ) &
+fi
+
+# The picture, when word found one: the lead image of the Wikipedia article
+# about the page's English word, in imv beside this window. In a window of
+# its own because less, which shows the page, can draw only text -- an image
+# sent through it arrives as garbage, whatever the terminal can do.
+#
+# imv -i names the window word-peek-picture, which the rule in
+# hypr/bindings.lua floats silently on the scratchpad without focus, so it
+# comes and goes with SUPER + S along with the page and never takes the keys.
+# This then sets the pair side by side, centred on the monitor in front: the
+# picture as tall as this window, as wide as its shape asks, and narrowed
+# if the monitor is not wide enough for both. Then focus comes back here, in
+# case the rule was not enough.
+#
+# In the background, so the page is readable while the image downloads; the
+# viewer's pid is kept in $dir for close_picture, which the EXIT trap runs.
+show_picture() {
+  local url name img pic iw ih geom lx ly px py pw ph mx my
+  url=$(jq -r '.picture.image // empty' "$dir/meta.json" 2>/dev/null)
+  # The address is whatever the API's reply said, so only the one server
+  # Wikipedia keeps its pictures on is accepted: anything else could send curl
+  # to a service on this machine, or be read as one of curl's options.
+  [[ $url == https://upload.wikimedia.org/* ]] && command -v imv >/dev/null || return 0
+  iw=$(jq -r '.picture.width // 4' "$dir/meta.json")
+  ih=$(jq -r '.picture.height // 3' "$dir/meta.json")
+  # Named for the article, so imv's title bar says what it shows. The
+  # extension is the URL's: Wikipedia renders SVGs to PNG, keeping .svg in
+  # the name, so the last one counts.
+  name=$(jq -r '.picture.title' "$dir/meta.json" | tr -c '[:alnum:] ()_-' '_')
+  img=$dir/${name:-picture}.$(sed -E 's/\?.*//; s/.*\.//' <<<"$url" | tr -cd '[:alnum:]')
+  curl -fsS --max-time 15 -A 'word-lookup/1.0 (personal dictionary lookup script)' \
+    --proto =https --globoff --max-filesize 20M -o "$img" --url "$url" || return 0
+
+  # Logical pixels throughout: monitor size over its scale, less the bar's
+  # reserved strip. 16 px between the windows and around the pair. Worked
+  # out before imv starts, so the window can open where it belongs.
+  [[ -n $self ]] && geom=$(hyprctl -j monitors 2>/dev/null | jq -r \
+    --argjson iw "$iw" --argjson ih "$ih" \
+    --argjson self "$(hyprctl clients -j | jq --arg a "$self" '.[] | select(.address == $a) | .size')" '
+    .[] | select(.focused)
+    | (.reserved // [0,0,0,0]) as $r
+    | (.x + $r[0]) as $ax | (.y + $r[1]) as $ay
+    | ((.width / .scale | floor) - $r[0] - $r[2]) as $aw
+    | ((.height / .scale | floor) - $r[1] - $r[3]) as $ah
+    | 16 as $gap | $self[0] as $lw | $self[1] as $lh
+    | ([$lh, $ah - 2 * $gap] | min) as $h0
+    | ([($h0 * $iw / $ih | floor), ($aw - $lw - 3 * $gap)] | min) as $room
+    | (if $room >= 280 then $room else ([$h0 * $iw / $ih, $aw * 0.4] | min | floor) end) as $pw
+    | ([$h0, ($pw * $ih / $iw | floor)] | min) as $ph
+    | (if $room >= 280 then ($ax + ($aw - $lw - $gap - $pw) / 2 | floor)
+       else ($ax + ($aw - $lw) / 2 | floor) end) as $lx
+    | ($ay + ($ah - $lh) / 2 | floor) as $ly
+    | (if $room >= 280 then $lx + $lw + $gap else $ax + $aw - $pw - $gap end) as $px
+    | ($ly + ($lh - $ph) / 2 | floor) as $py
+    | "\($lx) \($ly) \($px) \($py) \($pw) \($ph) \(.x) \(.y)"')
+  read -r lx ly px py pw ph mx my <<<"${geom:-}"
+
+  # The picture's size and place as a window rule, set just before imv
+  # starts, so its first frame is already the right one -- placed after it
+  # appears, it opened at the image's own size in mid-screen and then jumped.
+  # A rule's move counts from the monitor's corner, not the layout's, hence
+  # less the monitor's position. Named, so each lookup rewrites the one rule
+  # instead of piling up new ones.
+  # Run outside a lookup window, from a shell, there is no page to sit
+  # beside; the picture is then just centred, rather than left wherever the
+  # last lookup's rule put it.
+  if [[ -n ${mx:-} ]]; then
+    hyprctl eval "hl.window_rule({ name = \"word-peek-picture-place\",
+      match = { class = \"^(word-peek-picture)\$\" },
+      size = { $pw, $ph }, move = { $((px - mx)), $((py - my)) } })" >/dev/null 2>&1
+  else
+    hyprctl eval "hl.window_rule({ name = \"word-peek-picture-place\",
+      match = { class = \"^(word-peek-picture)\$\" },
+      size = { 640, 480 }, center = true })" >/dev/null 2>&1
+  fi
+
+  imv -i word-peek-picture "$img" >/dev/null 2>&1 &
+  echo $! >"$dir/picture.pid"
+
+  for _ in {1..40}; do
+    pic=$(hyprctl clients -j 2>/dev/null |
+      jq -r --argjson pid "$(<"$dir/picture.pid")" '.[] | select(.pid == $pid) | .address' | head -1)
+    [[ -n $pic ]] && break
+    sleep 0.05
+  done
+  [[ -n $pic && -n ${mx:-} ]] || return 0
+
+  # The rule should already have placed the picture; this is the same again
+  # by dispatcher, in case it did not, and then the page moves aside for it.
+  hyprctl dispatch "hl.dsp.window.resize({ x = $pw, y = $ph, relative = false, window = \"address:$pic\" })" >/dev/null 2>&1
+  hyprctl dispatch "hl.dsp.window.move({ x = $px, y = $py, relative = false, window = \"address:$pic\" })" >/dev/null 2>&1
+  hyprctl dispatch "hl.dsp.window.move({ x = $lx, y = $ly, relative = false, window = \"address:$self\" })" >/dev/null 2>&1
+  hyprctl dispatch "hl.dsp.focus({ window = \"address:$self\" })" >/dev/null 2>&1
+}
+show_picture &
+
+# The same pager and flags as leave-peek and msg-peek, for their reasons: -R
+# passes the colours through, -P pins the hint so it cannot scroll away, -c
+# paints from the top whatever this TERM's alternate screen does, -~ blanks
+# the tildes past the end, and --quit-on-intr lets Ctrl-C close it as well as
+# q. No -S: word has already wrapped every line to the window.
+hint='  q to close '
+[[ ${WORD_PEEK_SAY:-} == 1 ]] && hint='  q to close · p to hear it in English '
+clear
+less -R -c -~ --quit-on-intr -Ps"$hint" "$page"

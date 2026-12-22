@@ -1,0 +1,14 @@
+-- Personal Hyprland configuration with no stock file of its own.
+--
+-- Hooked into ~/.config/hypr/hyprland.lua by setup/install.sh. That file ends
+-- with the place Omarchy leaves for "any other personal Hyprland
+-- configuration", after require("default.hypr.toggles"), and our block lands
+-- right there.
+--
+-- `o` is Omarchy's helper table (default/hypr/helpers.lua), set up before
+-- this runs. A string match in o.window is a regex on the window class.
+--
+-- Nothing here at the moment. Slack's workspace rule, the one rule this file
+-- held, is in bindings.lua beside Slack's key, with the other rules that open
+-- an app on a numbered workspace: they share a helper that picks the focused
+-- screen's workspace, and bindings.lua loads first.

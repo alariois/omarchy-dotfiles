@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+#
+# az-guard -- move an Azure account's client secret out of env.yaml, which
+# anything running as you can decrypt, into a store only root can read. From
+# then on az-select asks for a fingerprint on every switch to it, and the
+# terminal gets tokens that end after an hour instead of the secret.
+#
+#   az-guard acme-dev                     # move it; asks before it starts
+#   az-guard --renew acme-dev             # a guarded one: a new secret
+#   az-guard --load acme-dev              # only this one, from Bitwarden; all: cloud-load
+#   az-guard --bitwarden superhands ...   # which bwu account holds the secret
+#   az-guard --years 1 ...                # how long the new secret lasts
+#
+# Moving takes your own `az login` in that tenant, once, since the app cannot
+# make secrets for itself. The secret that was in env.yaml is replaced, not
+# moved, as copies of it may be anywhere: a new one is made, saved in Bitwarden
+# and in root's store, and once it signs in the old one is deleted -- with the
+# copy az kept in this account's config directory.
+#
+# Whatever fails before env.yaml is changed is undone.
+
+set -euo pipefail
+
+DOTFILES=$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/.." && pwd)
+# shellcheck source=../lib/env.sh
+source "$DOTFILES/lib/env.sh"
+# shellcheck source=../lib/cloud.sh
+source "$DOTFILES/lib/cloud.sh"
+# shellcheck source=../lib/bw.sh
+source "$DOTFILES/lib/bw.sh"
+# shellcheck source=../lib/guard.sh
+source "$DOTFILES/lib/guard.sh"
+
+usage() {
+  awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
+  exit "${1:-0}"
+}
+
+# How the secrets made here are called in Azure, which is how --renew knows
+# the one it replaces.
+SECRET_NAME=$AZ_GUARD_SECRET
+
+query="" load=false renew=false bw_account="" years=""
+while (( $# )); do
+  case $1 in
+    --load)        load=true; shift ;;
+    --renew)       renew=true; shift ;;
+    --bitwarden)   [[ -n ${2:-} ]] || die "--bitwarden needs a bwu account"; bw_account=$2; shift 2 ;;
+    --bitwarden=*) bw_account=${1#*=}; shift ;;
+    --years)       [[ -n ${2:-} ]] || die "--years needs a number"; years=$2; shift 2 ;;
+    --years=*)     years=${1#*=}; shift ;;
+    -h|--help)     usage 0 ;;
+    -*)            die "unknown argument: $1  (try --help)" ;;
+    *)             [[ -z $query ]] || die "one account at a time"; query=$1; shift ;;
+  esac
+done
+[[ -n $query ]] || usage 2
+[[ -z $years || $years =~ ^[1-9]$ ]] || die "--years takes a number from 1 to 9"
+
+for tool in az jq yq sops bw sudo; do
+  command -v "$tool" >/dev/null || die "$tool is not installed -- setup/install.sh installs it"
+done
+[[ -x $CLOUD_KEY ]] && cmp -s "$CLOUD_KEY" "$DOTFILES/bin/cloud-key" ||
+  die "$CLOUD_KEY is missing or out of date -- setup/install.sh, run in a terminal, installs it"
+$CLOUD_TERMINAL || die "needs a terminal: it asks before it changes anything"
+env_is_encrypted || die "env.yaml is not encrypted -- 'env-secrets init' first"
+json=$(env_json) || die "could not open env.yaml (env-secrets check)"
+
+# Your own az login, not the account this terminal is switched to.
+[[ -z $(cloud_az_slug "${AZURE_CONFIG_DIR-}") ]] || unset AZURE_CONFIG_DIR
+
+entry=$(jq -c --arg q "$query" "$CLOUD_JQ_DEFS"'
+  ($q | ascii_downcase) as $q |
+  [(.azure // [])[] | select((.name | slug) == $q or (.name | ascii_downcase) == $q)][0] // empty' <<<"$json")
+[[ -n $entry ]] || { cloud_bad "no Azure account called '$query' in env.yaml"; cloud_list azure; exit 1; }
+name=$(jq -r .name <<<"$entry")
+slug=$(jq -r "$CLOUD_JQ_DEFS"' .name | slug' <<<"$entry")
+app=$(jq -r .client_id <<<"$entry")
+tenant=$(jq -r .tenant_id <<<"$entry")
+guarded=$(jq -r '.guarded == true' <<<"$entry")
+item_name="Azure $slug secret (omarchy-dotfiles)"
+
+# {username, password} on stdin, into root's store -- which signs in with it
+# first, and keeps it only when that works.
+store_secret() {
+  echo "Storing the secret of $name for root:"
+  { printf '%s\n' "$entry"; cat; } |
+    jq -sc '.[0] + {client_secret: .[1].password}' |
+    sudo -- "$CLOUD_KEY" put azure "$slug" >/dev/null
+}
+
+if $load; then
+  [[ $guarded == true ]] || die "$name is not guarded -- az-guard $slug moves it"
+  bw_open
+  item=$(bw_item) || exit 1
+  jq -c .login <<<"$item" | store_secret || exit 1
+  cloud_ok "stored -- az-select --profile $slug"
+  exit 0
+fi
+
+if [[ $guarded == true ]] && ! $renew; then
+  die "$name is guarded already -- --renew makes it a new secret, --load gets it from Bitwarden"
+elif [[ $guarded != true ]] && $renew; then
+  die "$name is not guarded yet -- az-guard $slug moves it, with a new secret"
+fi
+
+# ── what is there ────────────────────────────────────────────────────
+
+others=$(jq -r --arg a "$app" --arg n "$name" '[(.azure // [])[] | select(.client_id == $a and .name != $n) | .name] | join(", ")' <<<"$json")
+[[ -z $others ]] || die "$others signs in as the same app -- this handles only an app of one entry"
+# Whatever env.yaml has wrong is to stop this now, not halfway.
+cloud_sync --force || exit 1
+
+show=$(az account show --output json 2>/dev/null) || die "az is not signed in -- run 'az login' first, as yourself"
+login=$(jq -r .user.name <<<"$show")
+[[ $(jq -r .user.type <<<"$show") == user ]] || die "az is signed in as an app -- run 'az login' as yourself"
+[[ $(jq -r .tenantId <<<"$show") == "$tenant" ]] ||
+  die "your az login is in tenant $(jq -r .tenantId <<<"$show"), and $name is in $tenant -- az login --tenant $tenant"
+
+if ! creds=$(az ad app credential list --id "$app" --output json 2>&1); then
+  cloud_bad "could not list the secrets of app $app"; guard_explain "$creds"; exit 1
+fi
+# The one to delete at the end. Azure keeps three characters of a secret, so
+# two could look alike: then neither goes.
+if $renew; then
+  mapfile -t old < <(jq -r --arg n "$SECRET_NAME" '.[] | select((.displayName // "") | startswith($n)) | .keyId' <<<"$creds")
+else
+  hint=$(jq -r '.client_secret[0:3]' <<<"$entry")
+  mapfile -t old < <(jq -r --arg h "$hint" '.[] | select(.hint == $h) | .keyId' <<<"$creds")
+fi
+
+# What else signs in as this app: secrets, certificates, federated logins. Not
+# known to anything here, so they stay unless you say otherwise -- but the
+# account is not only behind a fingerprint while they are there.
+extra=$(jq -c --argjson old "$(printf '%s\n' "${old[@]}" | jq -Rnc '[inputs | select(. != "")]')" \
+  '[.[] | select(.keyId as $k | $old | index($k) | not)]' <<<"$creds")
+certs=$(az ad app credential list --id "$app" --cert --query 'length(@)' --output tsv 2>/dev/null) || certs="?"
+feds=$(az ad app federated-credential list --id "$app" --query 'length(@)' --output tsv 2>/dev/null) || feds="?"
+# And the other apps in env.yaml with a role on this subscription.
+sub=$(jq -r .subscription_id <<<"$entry")
+also=""
+while IFS=$'\t' read -r other oapp osub; do
+  [[ -n $other ]] || continue
+  if [[ $osub == "$sub" ]] ||
+     [[ -n $(az role assignment list --assignee "$oapp" --scope "/subscriptions/$sub" --include-inherited \
+         --query '[].roleDefinitionName' --output tsv 2>/dev/null) ]]; then
+    also+="${also:+, }$other"
+  fi
+done < <(jq -r --arg n "$name" --arg t "$tenant" '(.azure // [])[] |
+  select(.name != $n and .tenant_id == $t and .guarded != true) | [.name, .client_id, .subscription_id] | @tsv' <<<"$json")
+
+[[ -n $years ]] || { years=$(ask_choice "How long the new secret lasts" "2 years" "1 year" "2 years" "5 years"); years=${years%% *}; }
+
+echo
+echo "Azure  $name$(cloud_prod_tag "$(jq -r '.prod == true' <<<"$entry")")  subscription $(jq -r .subscription_id <<<"$entry")"
+echo "       signed in as $login"
+echo
+echo "  - make the app $app a new secret, for $years year(s)"
+echo "  - save it in Bitwarden and in root's store"
+$renew || echo "  - take the secret out of env.yaml, and az's copy of it off the disk"
+if (( ${#old[@]} == 1 )); then echo "  - delete the old secret, ${old[0]}, once the new one signs in"
+else echo "  - leave the old secret in Azure: ${#old[@]} could be it, so that one is yours to delete"; fi
+if [[ $extra != "[]" ]]; then
+  echo "  - ask about the app's other secrets, which also sign in, with no fingerprint:"
+  jq -r '.[] | "      \(.displayName // "no name"), until \(.endDateTime[0:10])"' <<<"$extra"
+fi
+[[ $certs == 0 ]] || cloud_bad "the app also has certificates ($certs), which stay"
+[[ $feds == 0 ]] || cloud_bad "the app also has federated logins ($feds), which stay"
+[[ -z $also ]] || cloud_bad "$also reaches the same subscription and stays as it is, without a fingerprint"
+echo
+[[ $(ask_yes_no "Go ahead?" true) == true ]] || { echo "Nothing was changed."; exit 0; }
+
+bw_open
+old_items=$(bw_items) || die "could not read $bw_account's items -- nothing was changed"
+$renew || [[ $(jq length <<<"$old_items") == 0 ]] ||
+  die "$bw_account already has an item \"$item_name\" -- see what it is for, and delete it first"
+
+# ── create, undone if the run ends before env.yaml has changed ───────
+
+undo=() written=false finished=false
+rollback() {
+  local i kind id
+  guard_forget_sudo
+  if $written; then
+    $finished || cloud_bad "$name works the new way, but the old secret may still work too: ${old[*]:-see the app in the portal}"
+    return 0
+  fi
+  (( ${#undo[@]} )) || return 0
+  echo
+  cloud_bad "stopped before env.yaml was changed -- removing what this run created"
+  for (( i = ${#undo[@]} - 1; i >= 0; i-- )); do
+    read -r kind id <<<"${undo[i]}"
+    case $kind in
+      secret) az ad app credential delete --id "$app" --key-id "$id" ;;
+      item)   bw_as "$bw_account" delete item "$id" --permanent ;;
+    esac >/dev/null 2>&1 && cloud_info "removed: $kind $id" || cloud_bad "could not remove: $kind $id"
+  done
+}
+trap rollback EXIT
+
+errs=$(mktemp)
+if ! secret=$(az ad app credential reset --id "$app" --append --years "$years" \
+    --display-name "$SECRET_NAME, $(date +%F)" --query password --output tsv 2>"$errs") || [[ -z $secret ]]; then
+  cloud_bad "could not make a new secret"; guard_explain "$(grep -v '^WARNING' "$errs")"
+  rm -f "$errs"
+  exit 1
+fi
+rm -f "$errs"
+# The new one is the id that was not there before.
+record=$(az ad app credential list --id "$app" --output json 2>/dev/null |
+  jq -r --argjson b "$creds" '[.[] | select(.keyId as $k | $b | any(.keyId == $k) | not)][0] // empty
+    | [.keyId, .endDateTime[0:10]] | @tsv') || record=""
+IFS=$'\t' read -r new_id expires <<<"$record"
+[[ -n $new_id ]] || die "made a new secret, but could not find it in the app's list -- delete the newest \"$SECRET_NAME\" one in the portal"
+undo+=("secret $new_id")
+cloud_ok "made a new secret, valid until $expires"
+
+login_json=$(printf '%s' "$secret" | jq -Rsc --arg u "$app" '{username: $u, password: .}')
+unset secret
+item=$(bw_save "Client secret of the app $app, until $expires. cloud-load puts it on another machine." <<<"$login_json")
+[[ -n $item ]] || die "Bitwarden did not take the secret"
+undo+=("item $item")
+cloud_ok "saved it in Bitwarden, $bw_account: \"$item_name\""
+
+echo
+store_secret <<<"$login_json" || exit 1
+unset login_json
+cloud_ok "stored, and Azure signs in with it"
+
+E_NAME=$name EXPIRES=$expires env_update '(.azure[] | select(.name == strenv(E_NAME))) |=
+  (del(.client_secret) | .secret_expires = strenv(EXPIRES) | .secret_expires style="double" | .guarded = true)' || exit 1
+written=true
+$renew || cloud_ok "took the secret out of env.yaml"
+# Not a reason to stop: the old secret is still good.
+cloud_sync || cloud_bad "could not update the account list -- see above"
+
+# ── what the old one leaves behind ───────────────────────────────────
+
+rc=0
+own=${CLOUD_STATE:?}/azure/${slug:?}
+rm -f -- "$own"/service_principal_entries.* "$own"/msal_token_cache.* "$own"/msal_http_cache.* "$own/azureProfile.json"
+if (( ${#old[@]} == 1 )); then
+  if az ad app credential delete --id "$app" --key-id "${old[0]}" >/dev/null 2>&1; then
+    cloud_ok "deleted the old secret ${old[0]}"
+  else
+    cloud_bad "could not delete the old secret ${old[0]} -- it still works; delete it in the portal"
+    rc=1
+  fi
+fi
+finished=true
+while IFS=$'\t' read -r id label <&3; do
+  [[ -n $id ]] || continue
+  if [[ $(ask_yes_no "The app also has the secret $label. Delete it?" false) != true ]]; then
+    cloud_info "kept the secret $label -- it signs in without a fingerprint"
+  elif az ad app credential delete --id "$app" --key-id "$id" >/dev/null 2>&1; then
+    cloud_ok "deleted the secret $label"
+  else
+    cloud_bad "could not delete the secret $label"; rc=1
+  fi
+done 3< <(jq -r '.[] | [.keyId, "\"\(.displayName // "no name")\", until \(.endDateTime[0:10])"] | @tsv' <<<"$extra")
+while IFS= read -r id; do
+  [[ -n $id ]] || continue
+  bw_as "$bw_account" delete item "$id" >/dev/null 2>&1 || { cloud_bad "could not delete the old Bitwarden item $id"; rc=1; }
+done < <(jq -r '.[].id' <<<"$old_items")
+
+echo
+cloud_ok "$name is guarded: every az-select to it asks for a fingerprint"
+cloud_info "terminals already on it need it again: az-select --profile $slug"
+[[ -z $also ]] || cloud_bad "still without a fingerprint, through env.yaml: $also"
+cloud_info "your own az login can make this app new secrets -- when you are done with it: az logout"
+bundle_autosave
+cloud_info "on your other machines: cloud-load"
+exit "$rc"

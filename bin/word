@@ -1,0 +1,1590 @@
+#!/usr/bin/env python3
+"""
+word -- is it spelled right, and what does it mean, in English and Estonian.
+
+    word malicious               # an English word: spelling, meaning, Estonian
+    word --et pahatahtlik        # an Estonian word: õigekiri, tähendus, English
+    word --format markdown ...   # the page as Markdown (also when piped)
+    word --json mallicious       # what each source said, as JSON
+    word --no-claude ...         # never ask Claude, even when the web falls short
+    word --claude ...            # ask Claude as well, even when the web had it all
+
+Prints the page on stdout -- rendered with colours on a terminal, Markdown
+when piped -- and one progress line per source on stderr, so word-peek can
+show the progress in its window while the page goes to a file for its pager.
+Whichever language the word is in, the page explains it in both: the word,
+its counterpart in the other language, and what each means.
+
+Every source is online and none needs a key:
+
+  Google       the dictionary endpoint Google's own Translate browser
+               extension calls. Spelling correction in both languages, the
+               translation, alternatives by part of speech, Oxford definitions
+               for English words. Unofficial -- see google() for what that
+               costs and what covers for it.
+  Wiktionary   through dictionaryapi.dev: more English senses, examples, IPA.
+  Sõnaveeb     EKI's dictionary portal: the Estonian meaning, synonyms,
+               examples and EKI's own English equivalents, plus suggestions
+               for a word it does not know.
+  EKI archive  arhiiv.eki.ee: ÕS 2018 as a second opinion on Estonian
+               spelling, EKSS for the meaning when Sõnaveeb is out of reach,
+               and the inglise-eesti dictionary for English words.
+  TartuNLP     the University of Tartu's translation API, only when Google
+               cannot be reached.
+  Datamuse     English spelling suggestions, only when Google cannot be
+               reached.
+
+When the web still leaves a gap -- no meaning in one of the languages, no
+counterpart, or no recognisable word at all -- the gap goes to `claude -p`,
+and the page shows that answer in a section of its own, headed as Claude's.
+Nothing Claude writes is mixed into what the web said.
+
+Why not Google's AI overview, which is what a search shows: a headless browser
+gets Google's "unusual traffic" captcha on its very first query, and a plain
+HTTP fetch gets a page that needs JavaScript. Getting past both means driving
+a real, logged-in browser, which breaks whenever Google changes its markup and
+is against its terms. The overview's facts come from the same dictionaries
+this reads directly, and the gap-filling prose is what the Claude fallback is.
+"""
+
+import argparse
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import termios
+import threading
+import tty as termtty
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
+
+# A browser's User-Agent rather than urllib's own. Google's endpoint answers
+# "Python-urllib" with an error page, and nothing here identifies the user.
+UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/158.0 Safari/537.36")
+TIMEOUT = 12
+# TIMEOUT limits one silence on the socket, not the whole reply; these stop a
+# service that keeps sending from filling the memory. The largest real reply,
+# a Sõnaveeb page, is well under a megabyte.
+MAX_REPLY = 10 * 1024 * 1024
+REPLY_TIME = 30
+CLAUDE_MODEL = os.environ.get("WORD_CLAUDE_MODEL", "sonnet")
+
+# How many related words a line may list before it is cut with an ellipsis.
+# Sõnaveeb gives "pahatahtlik" thirty near-synonyms; the page is for reading.
+MAX_LIST = 10
+
+
+class SourceError(Exception):
+    """A source could not be reached or answered with something unusable."""
+
+
+class NotFound(Exception):
+    """A source answered, and its answer was that it does not know the word."""
+
+
+# --------------------------------------------------------------------- HTTP --
+
+def read_reply(r):
+    """The whole body, given up on when it is too long or takes too long."""
+    give_up = time.monotonic() + REPLY_TIME
+    body = bytearray()
+    # read1 returns what has arrived rather than waiting for a full block, so
+    # a reply that trickles in still meets the clock.
+    while chunk := r.read1(65536):
+        body += chunk
+        if len(body) > MAX_REPLY:
+            raise SourceError(f"sent more than {MAX_REPLY >> 20} MB")
+        if time.monotonic() > give_up:
+            raise SourceError(f"still sending after {REPLY_TIME} s")
+    # Unlike read(), read1 says nothing when the connection closes early. An
+    # OSError, so http() tries once more as it does for a reset connection.
+    if r.length:
+        raise OSError("the reply was cut off")
+    return bytes(body)
+
+
+def http(url, *, json_body=None, tries=2, ua=UA):
+    headers = {"User-Agent": ua, "Accept-Language": "en,et;q=0.8"}
+    data = None
+    if json_body is not None:
+        data = json.dumps(json_body).encode()
+        headers["Content-Type"] = "application/json"
+    last = "no answer"
+    for attempt in range(tries):
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers)
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                charset = r.headers.get_content_charset() or "utf-8"
+                return read_reply(r).decode(charset, "replace")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise NotFound() from None
+            last = f"HTTP {e.code}"
+            # 429 and 5xx can pass; any other 4xx will say the same again.
+            if e.code < 500 and e.code != 429:
+                break
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            # One retry, because Sõnaveeb now and then resets a connection
+            # that succeeds a moment later.
+            last = str(getattr(e, "reason", e)) or type(e).__name__
+        if attempt + 1 < tries:
+            time.sleep(0.8)
+    raise SourceError(last)
+
+
+def q(s):
+    return urllib.parse.quote(s, safe="")
+
+
+# ---------------------------------------------------------------------- DOM --
+# Sõnaveeb and the EKI archive are HTML only. Their markup carries semantic
+# class names (definition-value, synonym, tervikart), so a tiny tree with a
+# find-by-class is enough, and it keeps this file stdlib-only like the rest of
+# bin/ -- no bs4 to install for one script.
+
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+        "meta", "param", "source", "track", "wbr"}
+
+
+class Node:
+    __slots__ = ("tag", "attrs", "children", "parent")
+
+    def __init__(self, tag, attrs=(), parent=None):
+        self.tag, self.attrs, self.children, self.parent = tag, dict(attrs), [], parent
+
+    def classes(self):
+        return (self.attrs.get("class") or "").split()
+
+    def iter(self):
+        for c in self.children:
+            if isinstance(c, Node):
+                yield c
+                yield from c.iter()
+
+    def find_all(self, tag=None, cls=None, pred=None):
+        return [n for n in self.iter()
+                if (tag is None or n.tag == tag)
+                and (cls is None or cls in n.classes())
+                and (pred is None or pred(n))]
+
+    def find(self, tag=None, cls=None, pred=None):
+        found = self.find_all(tag, cls, pred)
+        return found[0] if found else None
+
+    def text(self):
+        # Buttons are skipped: on Sõnaveeb they hold icon ligatures
+        # ("content_copy") and language chips, never the words themselves.
+        out = []
+
+        def walk(n):
+            for c in n.children:
+                if isinstance(c, str):
+                    out.append(c)
+                elif c.tag not in ("script", "style", "button"):
+                    walk(c)
+        walk(self)
+        return re.sub(r"\s+", " ", "".join(out)).strip()
+
+
+class _TreeBuilder(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = self.cur = Node("#root")
+
+    def handle_starttag(self, tag, attrs):
+        node = Node(tag, attrs, self.cur)
+        self.cur.children.append(node)
+        if tag not in VOID:
+            self.cur = node
+
+    def handle_startendtag(self, tag, attrs):
+        self.cur.children.append(Node(tag, attrs, self.cur))
+
+    def handle_endtag(self, tag):
+        # Close back to the matching open tag, which also forgives the
+        # unclosed <p> and <option> the EKI archive is full of.
+        node = self.cur
+        while node is not self.root and node.tag != tag:
+            node = node.parent
+        if node is not self.root:
+            self.cur = node.parent
+
+    def handle_data(self, data):
+        self.cur.children.append(data)
+
+
+def parse_html(s):
+    builder = _TreeBuilder()
+    builder.feed(s)
+    builder.close()
+    return builder.root
+
+
+# ------------------------------------------------------------------ sources --
+
+def google(word, src, tgt):
+    """Google Translate's dictionary data, as its browser extension gets it.
+
+    client=dict-chrome-ex on clients5.google.com is what the official Chrome
+    extension calls. The better-known client=gtx on translate.googleapis.com
+    answers this network with HTTP 429, so that one is out. Neither is a
+    published API: either can change shape or start refusing, so every caller
+    treats a SourceError as "carry on without Google", and TartuNLP, Datamuse
+    and Sõnaveeb's own suggestions cover the parts it would have answered.
+
+    hl=en keeps parts of speech in English ("adjective") on both directions;
+    Estonian ones come from Sõnaveeb instead.
+    """
+    params = [("client", "dict-chrome-ex"), ("sl", src), ("tl", tgt), ("hl", "en"),
+              ("dj", "1"), ("q", word)]
+    params += [("dt", d) for d in ("t", "bd", "qca", "md", "ex", "ss", "rm")]
+    try:
+        d = json.loads(http("https://clients5.google.com/translate_a/single?"
+                            + urllib.parse.urlencode(params)))
+    except json.JSONDecodeError:
+        raise SourceError("answered with something other than JSON") from None
+    sentences = d.get("sentences", [])
+    return {
+        "translation": "".join(s.get("trans", "") for s in sentences).strip(),
+        "translit": next((s["src_translit"] for s in sentences if s.get("src_translit")), None),
+        "spell": (d.get("spell") or {}).get("spell_res"),
+        "dict": [{"pos": e.get("pos", ""), "base": e.get("base_form"),
+                  "terms": [{"word": x["word"], "back": x.get("reverse_translation", [])}
+                            for x in e.get("entry", [])]}
+                 for e in d.get("dict", [])],
+        "definitions": [{"pos": e.get("pos", ""), "base": e.get("base_form"),
+                         "senses": [{"gloss": x.get("gloss", ""), "example": x.get("example")}
+                                    for x in e.get("entry", []) if x.get("gloss")]}
+                        for e in d.get("definitions", [])],
+        "synonyms": uniq(s for e in d.get("synsets", []) for x in e.get("entry", [])
+                         for s in x.get("synonym", [])),
+        "url": "https://translate.google.com/?" + urllib.parse.urlencode(
+            {"sl": src, "tl": tgt, "text": word, "op": "translate"}),
+    }
+
+
+def wiktionary(word):
+    """English senses from Wiktionary, through the Free Dictionary API."""
+    try:
+        data = json.loads(http("https://api.dictionaryapi.dev/api/v2/entries/en/" + q(word)))
+    except NotFound:
+        return None
+    ipa, senses, synonyms, url = None, [], [], None
+    for entry in data:
+        ipa = ipa or entry.get("phonetic") or next(
+            (p["text"] for p in entry.get("phonetics", []) if p.get("text")), None)
+        url = url or (entry.get("sourceUrls") or [None])[0]
+        for m in entry.get("meanings", []):
+            synonyms += m.get("synonyms", [])
+            for d in m.get("definitions", []):
+                senses.append({"pos": m.get("partOfSpeech", ""),
+                               "gloss": d.get("definition", ""),
+                               "example": d.get("example")})
+                synonyms += d.get("synonyms", [])
+    return {"ipa": ipa, "senses": senses, "synonyms": uniq(synonyms),
+            "url": url or f"https://en.wiktionary.org/wiki/{q(word)}"}
+
+
+def english_audio(word):
+    """Where an English word can be heard, best first.
+
+    Oxford's recording, which is what the speaker button in Google's
+    dictionary box plays: a person saying the word, in US English. They exist
+    for single words only, and a missing one is a plain 404, so a player can
+    just move on. Then Google Translate's speech synthesis, which says
+    anything, phrases included, in a voice that is clearly a machine's.
+
+    Not Wiktionary's recordings, though dictionaryapi.dev lists them: its
+    links to them answer 403, and the files behind them on Wikimedia Commons
+    would cost a lookup of their own for the few words Oxford has not
+    recorded.
+    """
+    urls = []
+    if " " not in word:
+        urls.append("https://ssl.gstatic.com/dictionary/static/sounds/oxford/"
+                    f"{q(word.lower())}--_us_1.mp3")
+    urls.append("https://translate.google.com/translate_tts?" + urllib.parse.urlencode(
+        {"ie": "UTF-8", "client": "tw-ob", "tl": "en", "q": word}))
+    return urls
+
+
+SONAVEEB = "https://sonaveeb.ee"
+
+
+def sonaveeb(word, homonym=None):
+    """One Sõnaveeb search: the word's entry, or what Sõnaveeb offers instead.
+
+    Not found comes in two kinds, and they mean different things. "ei leitud,
+    aga see on vorm sõnast X" is an inflected form -- jalgrattaga is a form of
+    jalgratas -- so X is certain. "Mõned sarnased märksõnad" is a list of
+    lookalikes, the first of which is not reliably the one meant: for korvits
+    it puts kurvits ahead of kõrvits. Those are returned as suggestions for
+    the caller to weigh against Google and ÕS.
+
+    A page holds one homonym, the first unless `homonym` names another: tee 1
+    is a road, tee 2 tea, tee 3 the letter.
+    """
+    url = f"{SONAVEEB}/search/unif/dlall/dsall/{q(word)}"
+    if homonym:
+        url += f"/{q(str(homonym))}/est"
+    root = parse_html(http(url))
+    main = root.find("main") or root
+    title = main.find("h1", "search__lex-title")
+    if title is None:
+        text = main.text()
+        links = uniq(a.text() for a in main.find_all("a")
+                     if "/search/unif/" in a.attrs.get("href", "") and a.text())
+        if "vorm sõnast" in text and links:
+            return {"found": False, "url": url, "lemma": links[0], "suggestions": []}
+        return {"found": False, "url": url, "lemma": None, "suggestions": links}
+
+    # The page is one homonym's entry: EKI's unified dictionary first, then
+    # "Erialasõnastikud" (terminology databases), then a sidebar. Only the
+    # first part is the dictionary meaning, so everything is cut at whichever
+    # of the later headings comes first in document order.
+    order = {id(n): i for i, n in enumerate(main.iter())}
+    stop = min([order[id(h)] for h in main.find_all("h2")
+                if "search__sidebar-block-title" in h.classes()
+                or h.text().startswith("Erialasõnastikud")] or [len(order)])
+
+    def before_stop(n):
+        return order[id(n)] < stop
+
+    pos = main.find("span", "lang-code--unrestricted")
+    dataset = main.find("h2", "search__pre-block-title")
+    meanings = []
+    for panel in main.find_all("section", "meaning-panel", pred=before_stop):
+        meaning = {"definitions": [], "synonyms": [], "near": [], "related": {},
+                   "english": [], "examples": []}
+        for row in panel.find_all("div", "definition-row"):
+            lang = row.find("button", "lang-code")
+            # One definition can span several definition-value elements, one
+            # per clause, each carrying its own trailing "; ".
+            value = " ".join(v.text() for v in row.find_all(cls="definition-value"))
+            if value and (lang is None or lang.text() == "et"):
+                meaning["definitions"].append(value)
+        for block in panel.find_all("div", pred=lambda n: n.attrs.get("id", "").startswith(
+                ("full-synonym-collapse-panel", "near-synonym-collapse-panel"))):
+            words = [labelled(a) for a in block.find_all("a", "synonym")]
+            key = "synonyms" if block.attrs["id"].startswith("full") else "near"
+            meaning[key] += words
+        for label in panel.find_all("span", pred=lambda n: n.attrs.get("id", "").startswith(
+                "lexeme-related-meanings")):
+            target = label.parent.find("ul")
+            if target is not None:
+                meaning["related"][label.text()] = [a.text() for a in target.find_all("a")]
+        for block in panel.find_all("div", pred=lambda n: n.attrs.get("id", "").startswith(
+                "matches-show-more-panel") and n.attrs["id"].endswith("-eng")):
+            meaning["english"] += [a.text() for a in block.find_all("a")]
+        for group in panel.find_all("div", "dependence-group"):
+            caption = group.find("span", "text-caption")
+            if caption and caption.text() == "Näited":
+                for ex in group.find_all("span", "example-text"):
+                    inner = ex.find("span")
+                    meaning["examples"].append((inner or ex).text())
+        if meaning["definitions"] or meaning["english"]:
+            meanings.append(meaning)
+
+    homonyms = []
+    for item in main.find_all("li", "homonym-list-item"):
+        link = item.find("a", "homonym-item")
+        if link is None or not link.attrs.get("href", "").endswith("/est"):
+            continue
+        nr = item.find(cls="homonym-nr")
+        gloss = item.find(cls="homonym__text")
+        homonyms.append({"nr": nr.text() if nr else "",
+                         "gloss": gloss.text() if gloss else "",
+                         "selected": "selected" in item.classes()})
+
+    return {"found": True, "url": url, "headword": title.text(),
+            "pos": pos.text() if pos else "", "dataset": dataset.text() if dataset else "",
+            "meanings": meanings, "homonyms": homonyms,
+            "nr": next((h["nr"] for h in homonyms if h["selected"]), None)}
+
+
+def sense_english(word, glosses):
+    """The English word for each sense of an Estonian word, in one request.
+
+    Google's dictionary for laager offers "bearing, camp, encampment,
+    camping" with no say in which goes with which meaning. Translated with a
+    meaning's definition beside it -- "laager: võlli vm pöörlevat detaili
+    toetav masinaosa" -- it settles on one: "bearing: a machine part
+    supporting a shaft or other rotating part". The word before the colon is
+    that sense's English, and the rest is EKI's definition in English, for
+    free.
+
+    One line per sense and one request for them all, since the endpoint is
+    unofficial and asking it twenty times per lookup is how it starts saying
+    no. The lines come back in order; if they ever stop lining up, nothing is
+    returned rather than hints pinned to the wrong senses. A hint, not gospel:
+    "tee: t, T eesti tähestiku täht" comes back as "make".
+    """
+    lines = [f"{word}: {re.sub(r'\s+', ' ', g)}" for g in glosses]
+    out = google("\n".join(lines), "et", "en")["translation"].split("\n")
+    if len(out) != len(lines):
+        raise SourceError("the translated meanings did not line up")
+    hints = []
+    for line in out:
+        head, colon, rest = line.partition(":")
+        hints.append({"word": head.strip(), "gloss": rest.strip()} if colon
+                     else {"word": None, "gloss": line.strip()})
+    return hints
+
+
+def labelled(a):
+    """A synonym with its register label, e.g. "velo (kõnekeelne)"."""
+    word = a.text()
+    label = a.parent.find("span", "search__helper-text") if a.parent else None
+    return f"{word} ({label.text()})" if label is not None and label.text() else word
+
+
+EKI_NAMES = {"qs": "ÕS 2018", "ekss": "EKSS 2009", "ies": "EKI inglise-eesti"}
+
+
+def eki(code, word):
+    """One of the EKI archive's dictionaries: qs (ÕS), ekss, or ies.
+
+    Its search falls back to a fuzzy "laiendatud otsing" when the exact form is
+    not a headword, and says so -- which is what makes ÕS useful as a spelling
+    check: pahatalik comes back as the article for pahatahtlik.
+    """
+    url = f"https://arhiiv.eki.ee/dict/{code}/index.cgi?" + urllib.parse.urlencode(
+        {"Q": word, "F": "M"} if code != "ies" else {"Q": word})
+    root = parse_html(http(url))
+    info = " ".join(p.text() for p in root.find_all("p", "inf"))
+    articles = []
+    for art in root.find_all("div", "tervikart"):
+        head = art.find(cls="m")
+        if head is None:
+            continue
+        articles.append({
+            # The markers ÕS and EKSS write into headwords: + and | at compound
+            # boundaries, ` before a third-quantity syllable.
+            "headword": re.sub(r"[+`|_]", "", head.text()).strip(),
+            "definitions": [s.text() for s in art.find_all(cls="d")],
+            "examples": [s.text() for s in art.find_all(cls="n")],
+            "antonyms": [s.text() for s in art.find_all(cls="ant")],
+            "translations": [s.text() for s in art.find_all(cls="x")],
+        })
+    return {"url": url, "fuzzy": "laiendatud otsingut" in info, "articles": articles}
+
+
+# Wikimedia's API policy asks for an agent that says what it is rather than
+# passing for a browser; nothing in it identifies the user.
+WIKI_UA = "word-lookup/1.0 (personal dictionary lookup script)"
+
+# Search results that are not the thing itself: disambiguation pages, and
+# the films, albums and bands named after ordinary words. Matched against
+# Wikipedia's one-line description.
+NOT_THE_THING = re.compile(
+    r"topics referred to by the same term|disambiguation|\b(film|album|song|single|band"
+    r"|novel|video game|television|series|show|podcast|episode|musician|singer|rapper"
+    r"|actor|actress|company|brand|surname|given name)\b", re.I)
+
+
+def wikipedia_picture(word, context=None):
+    """The lead image of the Wikipedia article about an English word.
+
+    A search, with the chosen meaning's definition as context when there is
+    one: "bearing" plus "a machine part supporting a shaft" finds Bearing
+    (mechanical), not a compass bearing. Only an article named for the word
+    itself counts -- its title, less any "(...)", is the word or starts with
+    it -- because the search alone wanders: given a youth camp's definition
+    it offers YMCA first. An abstract word usually has only a disambiguation
+    page, which is skipped, so "malicious" gets no picture, which is right.
+    """
+    # Searching is what Wikipedia rate-limits -- a burst of test lookups got
+    # HTTP 429 -- so a word with no meaning to steer by is first asked for by
+    # title, which is cheap and follows redirects: "tea" is the article Tea.
+    # Only a title that is a disambiguation page or has no image falls back
+    # to a search.
+    #
+    # A chosen meaning goes the other way, straight to a search, because its
+    # word's own title is so often the disambiguation page: Bearing is.
+    # The context goes in as plain words, the first eight: EKI's definitions
+    # carry "(nt pilsen)", "8–12 °C" and dashes, which the search reads as
+    # syntax -- the lager one found nothing at all.
+    if context:
+        words = re.findall(r"[^\W_]+", context)[:8]
+        picture = wikipedia_query_picture(word, {"generator": "search", "gsrlimit": 6,
+                                                 "gsrsearch": " ".join([word] + words)})
+        if picture:
+            return picture
+    else:
+        picture = wikipedia_query_picture(word, {"titles": word, "redirects": 1})
+        if picture:
+            return picture
+    return wikipedia_query_picture(word, {"generator": "search", "gsrlimit": 6,
+                                          "gsrsearch": word})
+
+
+def wikipedia_query_picture(word, how):
+    params = {"action": "query", "prop": "pageimages|description|pageprops",
+              "piprop": "thumbnail", "pithumbsize": 800, "ppprop": "disambiguation",
+              "format": "json", "formatversion": 2, **how}
+    data = json.loads(http("https://en.wikipedia.org/w/api.php?"
+                           + urllib.parse.urlencode(params), ua=WIKI_UA))
+    pages = sorted(data.get("query", {}).get("pages", []), key=lambda p: p.get("index", 0))
+
+    def base(p):
+        return fold(re.sub(r"\s*\(.*\)$", "", p["title"]))
+
+    usable = [p for p in pages if p.get("thumbnail")
+              and "disambiguation" not in p.get("pageprops", {})
+              and not NOT_THE_THING.search(p.get("description", "") + " " + p["title"])]
+    pick = (next((p for p in usable if base(p) == fold(word)), None)
+            or next((p for p in usable if base(p).startswith(fold(word))), None))
+    if pick is None:
+        return None
+    thumb = pick["thumbnail"]
+    return {"title": pick["title"], "description": pick.get("description", ""),
+            "image": thumb["source"], "width": thumb.get("width"), "height": thumb.get("height"),
+            "page": "https://en.wikipedia.org/wiki/" + q(pick["title"].replace(" ", "_"))}
+
+
+def tartunlp(text, src, tgt):
+    data = json.loads(http("https://api.tartunlp.ai/translation/v2",
+                           json_body={"text": text, "src": src, "tgt": tgt}))
+    return (data.get("result") or "").strip()
+
+
+def datamuse(word):
+    data = json.loads(http("https://api.datamuse.com/words?"
+                           + urllib.parse.urlencode({"sp": word, "max": 5})))
+    return [x["word"] for x in data]
+
+
+CLAUDE_SYSTEM = (
+    "You are a careful English-Estonian lexicographer filling gaps a dictionary "
+    "lookup left. You have no web access: answer from your own knowledge, and say "
+    "so plainly when you are unsure or a word does not seem to exist. Be concise.")
+
+
+def claude(prompt):
+    """Ask Claude Code, non-interactively and with every tool switched off.
+
+    --tools "" and --strict-mcp-config mean it answers from the model alone,
+    so its section can honestly say "not from the web". --setting-sources ""
+    and the replaced system prompt keep this machine's hooks, plugins and
+    agent instructions out of a one-shot dictionary question; with them it
+    starts in about two seconds. It runs in XDG_RUNTIME_DIR so no project's
+    CLAUDE.md is picked up from whatever directory word was started in.
+    """
+    cmd = ["claude", "-p", prompt, "--model", CLAUDE_MODEL, "--tools", "",
+           "--strict-mcp-config", "--no-session-persistence", "--setting-sources", "",
+           "--system-prompt", CLAUDE_SYSTEM]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180,
+                           stdin=subprocess.DEVNULL,
+                           cwd=os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    except FileNotFoundError:
+        raise SourceError("the claude command is not installed") from None
+    except subprocess.TimeoutExpired:
+        raise SourceError("no answer within three minutes") from None
+    if r.returncode != 0 or not r.stdout.strip():
+        lines = [line for line in r.stderr.splitlines() if line.strip()]
+        raise SourceError(lines[-1] if lines else f"exited with {r.returncode}")
+    return r.stdout.strip()
+
+
+# ------------------------------------------------------------------ helpers --
+
+def uniq(items):
+    seen, out = set(), []
+    for item in items:
+        key = (item or "").strip().casefold()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(item.strip())
+    return out
+
+
+# C0, DEL and C1 -- everything a terminal could take for an instruction --
+# except the newline and tab that Claude's answer and long glosses may hold.
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def clean(value):
+    """Text from outside with its control characters turned into spaces, all
+    the way down what a source returned. It ends up on a terminal -- in a
+    progress line, the question about meanings, the page -- where an escape
+    sequence in it could, among other things, replace the clipboard. Done as
+    it comes in, so the colours this file adds later are not affected."""
+    if isinstance(value, str):
+        return CONTROL.sub(" ", value)
+    if isinstance(value, list):
+        return [clean(v) for v in value]
+    if isinstance(value, dict):
+        return {clean(k): clean(v) for k, v in value.items()}
+    return value
+
+
+def fold(s):
+    """Lowercase without diacritics, so "oun" and "õun" compare equal."""
+    return "".join(c for c in unicodedata.normalize("NFKD", s.casefold())
+                   if not unicodedata.combining(c))
+
+
+def similar(a, b):
+    """0..1, how alike two spellings are, diacritics aside."""
+    return difflib.SequenceMatcher(None, fold(a), fold(b)).ratio()
+
+
+def same(a, b):
+    return (a or "").strip().casefold() == (b or "").strip().casefold()
+
+
+def clean_query(raw):
+    # Whatever came with the word when it was copied: surrounding quotes and
+    # punctuation, a trailing newline, a run of spaces from a PDF.
+    s = re.sub(r"\s+", " ", clean(raw)).strip().strip("\"'“”„«»‘’`.,;:!?()[]{}<>*_").strip()
+    if not s:
+        raise SystemExit("word: nothing to look up")
+    if len(s) > 60 or len(s.split()) > 6:
+        short = s if len(s) <= 60 else s[:57] + "…"
+        raise SystemExit(f"word: “{short}” looks like a sentence, not a word or phrase")
+    # "Malicious" at the start of a copied sentence is still malicious;
+    # Wiktionary would 404 the capitalised form. ALL-CAPS is left alone,
+    # since that is more often an acronym than a shout.
+    if s[:1].isupper() and s[1:] == s[1:].lower():
+        s = s.lower()
+    return s
+
+
+class Progress:
+    """One line per finished source, on stderr, as they finish."""
+
+    def __init__(self, quiet):
+        self.quiet = quiet
+        self.lock = threading.Lock()
+
+    def say(self, line):
+        if not self.quiet:
+            with self.lock:
+                print(f"  {line}", file=sys.stderr, flush=True)
+
+
+class Lookup:
+    def __init__(self, query, lang, progress, choose=False, sense=None, homonym=None):
+        self.query, self.lang, self.progress = query, lang, progress
+        self.choose, self.sense, self.homonym = choose, sense, homonym
+        self.pool = ThreadPoolExecutor(max_workers=6)
+        self.errors = []
+        self.sources = {}
+        # Answers already fetched, so a source asked the same question twice
+        # (Wiktionary as a spelling check, then for the definitions) is asked
+        # once. Failures are not kept: the second ask is a free retry.
+        self.cache = {}
+
+    def call(self, label, fn, *args):
+        """Run one source, report it, and turn failure into None."""
+        key = (fn.__name__,) + args
+        if key in self.cache:
+            return self.cache[key]
+        start = time.monotonic()
+        try:
+            # Every source is run from here, so this is the one place its
+            # answer has to be cleaned; the errors below can quote one too.
+            result = clean(fn(*args))
+        except NotFound:
+            self.progress.say(f"·  {label}: no entry  ({time.monotonic() - start:.1f} s)")
+            self.cache[key] = None
+            return None
+        except SourceError as e:
+            why = clean(str(e))
+            self.progress.say(f"✗  {label}: {why}")
+            self.errors.append((label, why))
+            return None
+        except Exception as e:  # a parser meeting markup it did not expect
+            why = clean(f"{type(e).__name__}: {e}")
+            self.progress.say(f"✗  {label}: {why}")
+            self.errors.append((label, why))
+            return None
+        self.progress.say(f"✓  {label}  ({time.monotonic() - start:.1f} s)")
+        self.cache[key] = result
+        return result
+
+    def spawn(self, label, fn, *args):
+        return self.pool.submit(self.call, label, fn, *args)
+
+    def source(self, name, url):
+        if url:
+            self.sources.setdefault(name, url)
+
+
+# ------------------------------------------------------------------ English --
+
+def english_side(lk, word, g=None):
+    """Everything the page says about an English word, given its spelling."""
+    g_future = None if g is not None else lk.spawn(f"Google ({word})", google, word, "en", "et")
+    wk_future = lk.spawn(f"Wiktionary ({word})", wiktionary, word)
+    ies_future = lk.spawn(f"EKI inglise-eesti ({word})", eki, "ies", word)
+    if g_future is not None:
+        g = g_future.result()
+    wk, ies = wk_future.result(), ies_future.result()
+
+    if g:
+        lk.source("Google Translate", g["url"])
+    if wk:
+        lk.source("Wiktionary", wk["url"])
+    ies_terms = []
+    if ies and ies["articles"] and not ies["fuzzy"]:
+        ies_terms = uniq(t for a in ies["articles"] for t in a["translations"])
+        lk.source(EKI_NAMES["ies"], ies["url"])
+
+    return {
+        "word": word,
+        "audio": english_audio(word),
+        "ipa": (wk or {}).get("ipa") or (f"/{g['translit']}/" if g and g["translit"] else None),
+        "google": [d for d in (g or {}).get("definitions", []) if d["senses"]],
+        "wiktionary": (wk or {}).get("senses", []),
+        "synonyms": uniq((g or {}).get("synonyms", []) + (wk or {}).get("synonyms", [])),
+        "translation": (g or {}).get("translation", ""),
+        "dict": (g or {}).get("dict", []),
+        "ies": ies_terms,
+    }
+
+
+def has_english_meaning(en):
+    return bool(en and (en["google"] or en["wiktionary"]))
+
+
+# ----------------------------------------------------------------- Estonian --
+
+def estonian_side(lk, word, sv=None):
+    """Everything the page says about an Estonian word, given its spelling."""
+    if sv is None:
+        sv = lk.call(f"Sõnaveeb ({word})", sonaveeb, word)
+    if sv and not sv["found"] and sv.get("lemma"):
+        # An inflected form: the dictionary form is certain, so follow it.
+        word = sv["lemma"]
+        sv = lk.call(f"Sõnaveeb ({word})", sonaveeb, word)
+    ekss = None
+    if not (sv and sv["found"]):
+        # Sõnaveeb is the better dictionary, but when it is down or does not
+        # know the word, EKSS (2009) still often has it.
+        ekss = lk.call(f"EKSS ({word})", eki, "ekss", word)
+        if ekss and ekss["fuzzy"]:
+            # A fuzzy hit is some other word that looks like this one -- fine
+            # for a spelling hint, wrong as this word's meaning.
+            ekss["articles"] = [a for a in ekss["articles"] if fold(a["headword"]) == fold(word)]
+        if ekss and ekss["articles"]:
+            lk.source(EKI_NAMES["ekss"], ekss["url"])
+        else:
+            ekss = None
+    if sv and sv["found"]:
+        lk.source("Sõnaveeb", sv["url"])
+        word = sv["headword"] or word
+    return {"word": word, "sonaveeb": sv if sv and sv["found"] else None, "ekss": ekss}
+
+
+def has_estonian_meaning(et):
+    return bool(et and ((et["sonaveeb"] and et["sonaveeb"]["meanings"]) or et["ekss"]))
+
+
+def sonaveeb_english(et):
+    sv = (et or {}).get("sonaveeb")
+    return uniq(e for m in (sv or {}).get("meanings", []) for e in m["english"])
+
+
+# ------------------------------------------------------------------ lookups --
+
+def lookup_english(lk):
+    query = lk.query
+    g0 = lk.call(f"Google ({query})", google, query, "en", "et")
+    word, correction, alternatives = query, None, []
+
+    if g0 and g0["spell"] and not same(g0["spell"], query):
+        word, correction = g0["spell"], "Google spelling suggestion"
+    elif g0 is None:
+        # No Google, so no spelling check from it. Wiktionary knowing the word
+        # settles it; otherwise Datamuse's closest real word is the guess.
+        if lk.call(f"Wiktionary ({query})", wiktionary, query) is None:
+            suggestions = lk.call(f"Datamuse ({query})", datamuse, query) or []
+            # 0.85 keeps a one- or two-letter slip (mallicious, definately)
+            # and drops lookalikes of nonsense: flurbinate is not turbinate.
+            close = [s for s in suggestions if not same(s, query)
+                     and similar(query, s) >= 0.85]
+            if close:
+                word, correction = close[0], "Datamuse spelling suggestion"
+                alternatives = close[1:4]
+    if correction:
+        lk.progress.say(f"→  spelling: {query} → {word}")
+
+    # The picture is searched for alongside the rest, not after it.
+    picture_f = lk.spawn(f"Wikipedia picture ({word})", wikipedia_picture, word, None)
+    en = english_side(lk, word, g0 if same(word, query) else None)
+
+    # A dictionary has to know the word before anything is built on it.
+    # Google translates whatever it is given, words that do not exist
+    # included -- flurbinate comes back as "lainetama", and keyboard mash gets
+    # a "spelling fix" -- so a translation alone proves nothing, and looking
+    # up its Estonian meaning would explain a word nobody asked about.
+    if not (has_english_meaning(en) or en["dict"] or en["ies"]):
+        return unknown(lk, word, alternatives)
+
+    # Estonian counterparts, best first: Google's own translation, then its
+    # dictionary alternatives, then EKI's. A "translation" that is just the
+    # word again means Google had none -- serendipity comes back unchanged.
+    counterparts = []
+    if en["translation"] and not same(en["translation"], word):
+        counterparts.append(en["translation"])
+    counterparts += [t["word"] for d in en["dict"] for t in d["terms"]]
+    counterparts += en["ies"]
+    if not counterparts and g0 is None:
+        mt = lk.call(f"TartuNLP ({word})", tartunlp, word, "en", "et")
+        if mt and not same(mt, word):
+            counterparts.append(mt)
+            lk.source("TartuNLP", "https://translate.ut.ee/")
+    counterparts = uniq(counterparts)
+
+    # The first counterpart with an Estonian entry, trying two; if neither has
+    # one, the page stays with the first, which is the best translation.
+    et = None
+    for candidate in counterparts[:2]:
+        side = estonian_side(lk, candidate)
+        if et is None or has_estonian_meaning(side):
+            et = side
+        if has_estonian_meaning(side):
+            break
+
+    translations = []
+    if en["translation"] and not same(en["translation"], word):
+        translations.append(("en → et", "Google", [en["translation"]]))
+    for d in en["dict"]:
+        translations.append(("en → et", f"Google dictionary, {d['pos']}",
+                             [fmt_term(t) for t in d["terms"]]))
+    if en["ies"]:
+        translations.append(("en → et", EKI_NAMES["ies"], en["ies"]))
+    if counterparts and not translations:
+        translations.append(("en → et", "TartuNLP", counterparts[:1]))
+    if sonaveeb_english(et):
+        translations.append(("et → en", f"Sõnaveeb, for {et['word']}", sonaveeb_english(et)))
+
+    res = finish(lk, word, correction, alternatives, en, et, translations, known=True)
+    res["picture"] = with_picture_source(lk, picture_f.result())
+    return res
+
+
+def with_picture_source(lk, picture):
+    if picture:
+        lk.source("Wikipedia, for the picture", picture["page"])
+    return picture
+
+
+def lookup_estonian(lk):
+    query = lk.query
+    sv0_f = lk.spawn(f"Sõnaveeb ({query})", sonaveeb, query)
+    g0_f = lk.spawn(f"Google ({query})", google, query, "et", "en")
+    os_f = lk.spawn(f"ÕS 2018 ({query})", eki, "qs", query)
+    sv0, g0, os0 = sv0_f.result(), g0_f.result(), os_f.result()
+
+    word, correction, alternatives, sv = query, None, [], sv0
+    # Sõnaveeb unreachable counts as not found with no suggestions, so Google
+    # and ÕS can still fix the spelling between them.
+    if sv0 is None or (not sv0["found"] and not sv0.get("lemma")):
+        sv0 = sv0 or {"found": False, "lemma": None, "suggestions": []}
+        # A typo, or a word Sõnaveeb does not have. Gather the candidates
+        # from the sources that offer one, most trusted first: Google's
+        # spelling fix, then the dictionary form Google's entry is filed
+        # under (that is how "oun" turns out to be "õun", with no spelling fix
+        # offered), then the headword ÕS's fuzzy search lands on.
+        candidates = []
+        if g0 and g0["spell"] and not same(g0["spell"], query):
+            candidates.append((g0["spell"], "Google spelling suggestion"))
+        for d in (g0 or {}).get("dict", []):
+            if d["base"] and not same(d["base"], query):
+                candidates.append((d["base"], "Google dictionary entry"))
+        # ÕS's fuzzy search always lands somewhere, so its hit only counts
+        # when it is a near spelling of what was copied, not just a relative.
+        if os0 and os0["fuzzy"] and os0["articles"]:
+            hit = os0["articles"][0]["headword"]
+            if similar(hit, query) >= 0.75:
+                candidates.append((hit, "ÕS 2018 fuzzy search"))
+        word, correction = pick_correction(query, candidates, sv0["suggestions"])
+        alternatives = [s for s in sv0["suggestions"] if not same(s, word)][:5]
+        if word:
+            lk.progress.say(f"→  spelling: {query} → {word}")
+            sv = None   # estonian_side looks the corrected word up
+        else:
+            word = query
+
+    et = estonian_side(lk, word, sv)
+    if sv0 and not sv0["found"] and sv0.get("lemma") and not correction:
+        correction = "its dictionary form, per Sõnaveeb"
+    word = et["word"]
+
+    g = g0
+    if not same(word, query):
+        g = lk.call(f"Google ({word})", google, word, "et", "en")
+
+    # As in lookup_english: no dictionary entry, no building on the word.
+    # Google's dictionary block counts as one; its bare translation does not.
+    if not (has_estonian_meaning(et) or (g and g["dict"])):
+        return unknown(lk, word, alternatives)
+
+    # Which meaning, if the word has several. Chosen, its English goes first;
+    # otherwise the page keeps every meaning, as before.
+    sense = settle_sense(lk, et)
+    sense_hint = None
+    if sense is not None:
+        meaning = et["sonaveeb"]["meanings"][sense]
+        sense_hint = meaning.get("hint")
+        counterparts = list(meaning["english"])
+        if sense_hint and sense_hint["word"]:
+            counterparts.append(sense_hint["word"])
+    else:
+        counterparts = []
+
+    # English counterparts: EKI's own first, then Google's.
+    counterparts += sonaveeb_english(et)
+    if g and g["translation"] and not same(g["translation"], word):
+        counterparts.append(g["translation"])
+    counterparts += [t["word"] for d in (g or {}).get("dict", []) for t in d["terms"]]
+    if not counterparts and g is None:
+        mt = lk.call(f"TartuNLP ({word})", tartunlp, word, "et", "en")
+        if mt and not same(mt, word):
+            counterparts.append(mt)
+            lk.source("TartuNLP", "https://translate.ut.ee/")
+    counterparts = uniq(counterparts)
+
+    # The picture is for the first counterpart, which is nearly always the
+    # one the English section ends up with; searched for alongside it, with
+    # the chosen meaning's definition to steer it (bearing, the machine part).
+    def picture_context(english):
+        if sense_hint and same(english, sense_hint["word"]):
+            return sense_hint["gloss"]
+        return None
+    picture_f = (lk.spawn(f"Wikipedia picture ({counterparts[0]})", wikipedia_picture,
+                          counterparts[0], picture_context(counterparts[0]))
+                 if counterparts else None)
+
+    en = None   # chosen as in lookup_english
+    for candidate in counterparts[:2]:
+        side = english_side(lk, candidate)
+        if en is None or has_english_meaning(side):
+            en = side
+        if has_english_meaning(side):
+            break
+
+    translations = []
+    if sense_hint and sense_hint["word"]:
+        translations.append(("et → en", f"Google, for meaning {sense + 1}", [sense_hint["word"]]))
+    if sonaveeb_english(et):
+        translations.append(("et → en", "Sõnaveeb", sonaveeb_english(et)))
+    if g and g["translation"] and not same(g["translation"], word):
+        translations.append(("et → en", "Google", [g["translation"]]))
+    for d in (g or {}).get("dict", []):
+        translations.append(("et → en", f"Google dictionary, {d['pos']}",
+                             [fmt_term(t) for t in d["terms"]]))
+    if counterparts and not translations:
+        translations.append(("et → en", "TartuNLP", counterparts[:1]))
+    if en and en["ies"]:
+        translations.append(("en → et", f"{EKI_NAMES['ies']}, for {en['word']}", en["ies"]))
+    if g:
+        lk.source("Google Translate", g["url"])
+
+    res = finish(lk, word, correction, alternatives, en, et, translations, known=True)
+    picture = picture_f.result() if picture_f else None
+    if en and counterparts and not same(en["word"], counterparts[0]):
+        picture = lk.call(f"Wikipedia picture ({en['word']})", wikipedia_picture,
+                          en["word"], picture_context(en["word"]))
+    res["picture"] = with_picture_source(lk, picture)
+    # The English section explains its word in every sense Oxford knows;
+    # this says which one the chosen meaning is, when that is the word shown.
+    res["sense"] = sense
+    res["sense_gloss"] = (sense_hint["gloss"] if sense_hint and en
+                          and same(en["word"], sense_hint["word"]) else None)
+    return res
+
+
+# ------------------------------------------------------------------ meanings --
+
+def settle_sense(lk, et):
+    """Which of an Estonian word's meanings the page is about, if one.
+
+    Every meaning gets its English first (sense_english), for the page and
+    for the choosing. Then --homonym and --sense pick outright, or --choose
+    asks; with none of them, or Enter at the question, the page keeps every
+    meaning. Returns the chosen meaning's index in et["sonaveeb"], which a
+    homonym chosen here has already replaced.
+    """
+    sv = et["sonaveeb"]
+    if not sv:
+        return None
+    if lk.homonym and str(lk.homonym) != str(sv.get("nr")):
+        switch_homonym(lk, et, lk.homonym)
+        sv = et["sonaveeb"]
+    others = other_homonyms(sv)
+    annotate_senses(lk, et["word"], sv, others)
+    if lk.sense:
+        return lk.sense - 1 if 1 <= lk.sense <= len(sv["meanings"]) else None
+    if not lk.choose or len(sv["meanings"]) + len(others) < 2:
+        return None
+    pick = choose_sense(et["word"], sv, others)
+    if pick is None:
+        return None
+    kind, n = pick
+    if kind == "meaning":
+        return n
+    switch_homonym(lk, et, n)
+    annotate_senses(lk, et["word"], et["sonaveeb"], other_homonyms(et["sonaveeb"]))
+    return None
+
+
+def other_homonyms(sv):
+    # A homonym with no gloss is a prefix or abbreviation entry ("tee-").
+    return [h for h in sv["homonyms"] if not h["selected"] and h["gloss"]]
+
+
+def switch_homonym(lk, et, nr):
+    sv = lk.call(f"Sõnaveeb ({et['word']} {nr})", sonaveeb, et["word"], nr)
+    if sv and sv["found"]:
+        et["sonaveeb"] = sv
+        lk.sources["Sõnaveeb"] = sv["url"]
+
+
+MAX_SENSES = 15   # past this, the request gets long and the list longer
+
+
+def annotate_senses(lk, word, sv, others):
+    """Put each meaning's and other homonym's English on it, as "hint"."""
+    items = (sv["meanings"] + others)[:MAX_SENSES]
+    if len(items) < 2:
+        return
+    glosses = ["; ".join(x["definitions"]) if "definitions" in x else x["gloss"]
+               for x in items]
+    # A tuple, since Lookup.call keys its cache on the arguments.
+    hints = lk.call(f"Google (meanings of {word})", sense_english, word, tuple(glosses))
+    for item, hint in zip(items, hints or []):
+        item["hint"] = hint
+
+
+def choose_sense(word, sv, others):
+    """Ask, on the terminal, which meaning is meant.
+
+    On /dev/tty rather than stdout, which word-peek sends to a file, so the
+    question reaches the window either way. Up to nine choices take one
+    keypress; more need the number and Enter. Enter alone, Escape or anything
+    else is "all of them" -- the page as it was before there was a question.
+    """
+    # The raw descriptor: Python's text-mode "r+" wants a seekable file and
+    # refuses a terminal, which in testing skipped the question silently.
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return None
+    rows = [("meaning", i, m.get("hint"), "; ".join(m["definitions"]))
+            for i, m in enumerate(sv["meanings"])]
+    rows += [("homonym", h["nr"], h.get("hint"), f"({word} {h['nr']}) {h['gloss']}")
+             for h in others]
+    try:
+        try:
+            width = os.get_terminal_size(fd).columns
+        except OSError:
+            width = 80
+        eng = max((len((r[2] or {}).get("word") or "") for r in rows), default=0)
+        eng = min(eng, 22)
+        out = ["", f"  {BOLD}{word}{RESET} has {len(rows)} meanings. Which one?", ""]
+        for n, (_, _, hint, text) in enumerate(rows, 1):
+            english = ((hint or {}).get("word") or "")[:eng]
+            line = f"  {BULLET}{n:>2}{RESET}  {english:<{eng}}  "
+            room = max(10, width - len(strip_ansi(line)) - 1)
+            text = text if len(text) <= room else text[:room - 1] + "…"
+            out.append(line + DIM + text + RESET)
+        keys = f"1–{len(rows)}" if len(rows) <= 9 else "a number and Enter"
+        out += ["", f"  {keys} to choose · Enter for all of them", ""]
+        os.write(fd, "\n".join(out).encode())
+        answer = read_choice(fd, single=len(rows) <= 9)
+        os.write(fd, b"\n")
+    finally:
+        os.close(fd)
+    if answer.isdigit() and 1 <= int(answer) <= len(rows):
+        kind, key, _, _ = rows[int(answer) - 1]
+        return kind, key
+    return None
+
+
+def read_choice(fd, single):
+    if not single:
+        # The terminal's own line editing, echo and backspace included.
+        line = b""
+        while not line.endswith(b"\n"):
+            chunk = os.read(fd, 64)
+            if not chunk:
+                break
+            line += chunk
+        return line.decode("utf-8", "replace").strip()
+    old = termios.tcgetattr(fd)
+    try:
+        termtty.setcbreak(fd)
+        # Up to eight bytes, so an arrow key's whole escape sequence is read
+        # here as one non-answer instead of leaking into the pager after.
+        return os.read(fd, 8).decode("utf-8", "replace")[:1]
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def pick_correction(query, candidates, suggestions):
+    """Settle on one spelling for an Estonian word Sõnaveeb did not find.
+
+    First, anything that differs from what was copied only by õ/ä/ö/ü -- the
+    commonest typo of all, on a keyboard without them. That has to come before
+    agreement between sources: for "oun", Sõnaveeb does not suggest õun at all
+    but does suggest aun, and so does ÕS's fuzzy search, so agreement alone
+    would pick a haystack over an apple. Then a candidate Sõnaveeb also
+    suggests, since two unrelated sources agree. Then the most trusted
+    candidate alone, and only failing all of that Sõnaveeb's closest lookalike.
+    """
+    for word, how in candidates:
+        if fold(word) == fold(query):
+            return word, f"{how}, missing õ/ä/ö/ü"
+    for s in suggestions:
+        if fold(s) == fold(query):
+            return s, "Sõnaveeb suggestion, missing õ/ä/ö/ü"
+    by_key = {s.casefold(): s for s in suggestions}
+    for word, how in candidates:
+        if word.casefold() in by_key:
+            return by_key[word.casefold()], f"{how}, also suggested by Sõnaveeb"
+    if candidates:
+        return candidates[0]
+    # Last resort, and only for a near spelling: a correct compound Sõnaveeb
+    # simply does not list would otherwise be "fixed" into some other compound.
+    best = max(suggestions, key=lambda s: similar(query, s), default=None)
+    if best and similar(query, best) >= 0.75:
+        return best, "closest Sõnaveeb suggestion"
+    return None, None
+
+
+def fmt_term(t):
+    back = [b for b in t["back"] if b][:4]
+    return f"{t['word']} ({', '.join(back)})" if back else t["word"]
+
+
+def unknown(lk, guess, alternatives):
+    """No dictionary knows the word. A spelling a source offered that no
+    dictionary confirms either is only a guess, so it moves to the list of
+    other spellings, and the page stays headed with what was copied."""
+    if not same(guess, lk.query):
+        alternatives = uniq([guess] + alternatives)
+    return finish(lk, lk.query, None, alternatives, None, None, [], known=False)
+
+
+def finish(lk, word, correction, alternatives, en, et, translations, known):
+    gaps = []
+    if not known:
+        gaps.append("spelling")
+    if not has_english_meaning(en):
+        gaps.append("english")
+    if not has_estonian_meaning(et):
+        gaps.append("estonian")
+    if not any(t for t in translations):
+        gaps.append("translation")
+    return {
+        "query": lk.query, "lang": lk.lang, "word": word,
+        "correction": {"from": lk.query, "to": word, "how": correction} if correction else None,
+        "alternatives": alternatives, "known": known,
+        "en": en, "et": et, "translations": translations,
+        "gaps": gaps, "claude": None,
+        "sources": lk.sources, "errors": lk.errors,
+    }
+
+
+# ------------------------------------------------------------------- Claude --
+
+GAP_TEXT = {
+    "spelling": "no web source recognised the word, so its spelling is unconfirmed",
+    "english": "no English explanation was found",
+    "estonian": "no Estonian explanation (eestikeelne seletus) was found",
+    "translation": "no counterpart in the other language was found",
+}
+
+
+def ask_claude(res, lk, force):
+    gaps = list(res["gaps"])
+    if force and not gaps:
+        gaps = ["spelling", "english", "estonian", "translation"]
+    if not gaps:
+        return
+    en_word = (res["en"] or {}).get("word")
+    et_word = (res["et"] or {}).get("word")
+    language = "English" if res["lang"] == "en" else "Estonian"
+    lines = [
+        "A bilingual English-Estonian lookup tool searched online dictionaries for "
+        "a word the user asked about. Fill in only the parts listed as missing.",
+        "",
+        f'The user asked about: "{res["query"]}" (the user says it is {language})',
+        f'Spelling the tool settled on: "{res["word"]}"' if res["known"]
+        else "The tool could not recognise the word at all.",
+        f'English word: "{en_word}"' if en_word else "English word: not found",
+        f'Estonian word: "{et_word}"' if et_word else "Estonian word: not found",
+        "",
+        "Missing:",
+        *[f"- {GAP_TEXT[g]}" for g in gaps],
+        "",
+        "Answer in Markdown with only these level-3 headings, and only for the "
+        "missing parts:",
+        "### Spelling -- whether what the user asked about is spelled correctly, the right "
+        "spelling if not, and how sure you are.",
+        "### English -- in English: part of speech, the meaning(s), one example sentence.",
+        "### Eesti -- eesti keeles: sõnaliik, tähendus(ed), üks näitelause.",
+        "### Translation -- the best equivalents in the other language, commonest first.",
+        "No preamble and no closing remarks.",
+    ]
+    lk.progress.say(f"…  asking Claude ({CLAUDE_MODEL}): {', '.join(gaps)}")
+    text = lk.call(f"Claude ({CLAUDE_MODEL})", claude, "\n".join(lines))
+    if text:
+        res["claude"] = {"model": CLAUDE_MODEL, "gaps": gaps, "forced": force and not res["gaps"],
+                         "text": text}
+
+
+# ------------------------------------------------------------------- output --
+
+def clip(items, n=MAX_LIST):
+    items = list(items)
+    return ", ".join(items[:n]) + (", …" if len(items) > n else "")
+
+
+def render(res):
+    en, et = res["en"], res["et"]
+    en_word = en["word"] if en else None
+    et_word = et["word"] if et else None
+    first, second = (en_word, et_word) if res["lang"] == "en" else (et_word, en_word)
+    first = first or res["word"]
+    out = [f"# {first} ⇄ {second}" if second and not same(first, second) else f"# {first}", ""]
+
+    c = res["correction"]
+    if c:
+        out += [f"Asked for **{c['from']}** → looked up **{c['to']}** ({c['how']}).", ""]
+    # word-peek shows the picture in a window of its own; this says what it
+    # is of, since it is a guess like any search result.
+    pic = res.get("picture")
+    if pic:
+        about = f" -- {pic['description']}" if pic["description"] else ""
+        out += [f"Picture: *{pic['title']}*, from Wikipedia{about}.", ""]
+    if res["alternatives"]:
+        out += [f"Other spellings it could be: {clip(res['alternatives'], 5)}", ""]
+    if not res["known"]:
+        out += [f"**No web source recognised “{res['query']}”.**"
+                + (" What follows is Claude's answer." if res["claude"] else ""), ""]
+
+    sections = [english_section(en, res.get("sense_gloss")),
+                estonian_section(et, res.get("sense"))]
+    if res["lang"] == "et":
+        sections.reverse()
+    for section in sections:
+        out += section
+
+    if res["translations"]:
+        out += ["## Translations", ""]
+        for direction, source, items in res["translations"]:
+            out.append(f"- **{direction}** · {source}: {clip(items)}")
+        out.append("")
+
+    if res["claude"]:
+        cl = res["claude"]
+        why = ("asked for with --claude" if cl["forced"]
+               else "; ".join(GAP_TEXT[g] for g in cl["gaps"]))
+        out += [
+            "## Claude (AI) -- not from the web",
+            "",
+            f"> Written by Claude ({cl['model']}) without web access, because {why}.",
+            "> Not checked against any dictionary.",
+            "",
+            cl["text"].strip(),
+            "",
+        ]
+
+    if res["sources"]:
+        out += ["## Sources", ""]
+        out += [f"- {name}: {url}" for name, url in res["sources"].items()]
+        out.append("")
+    if res["errors"]:
+        out += ["## Could not reach", ""]
+        out += [f"- {label}: {msg}" for label, msg in res["errors"]]
+        out.append("")
+    return "\n".join(out).rstrip() + "\n"
+
+
+def english_section(en, sense_gloss=None):
+    if not en:
+        return []
+    head = f"## English: {en['word']}" + (f"  {en['ipa']}" if en["ipa"] else "")
+    out = [head, ""]
+    # The dictionaries below explain the English word in all its senses --
+    # "bearing" is a posture and a direction before it is a machine part --
+    # so the one the Estonian meaning chose goes first.
+    if sense_gloss:
+        out += ["*In this sense -- EKI's definition, translated by Google*", "",
+                f"> {sense_gloss}", ""]
+    if en["google"]:
+        out += ["*Oxford Languages, via Google*", ""]
+        for d in en["google"]:
+            for s in d["senses"]:
+                out.append(f"- **{d['pos']}** {s['gloss']}")
+                if s.get("example"):
+                    out.append(f"  - *{strip_tags(s['example'])}*")
+        out.append("")
+    if en["wiktionary"]:
+        out += ["*Wiktionary*", ""]
+        for s in en["wiktionary"][:8]:
+            out.append(f"- **{s['pos']}** {s['gloss']}")
+            if s.get("example"):
+                out.append(f"  - *{s['example']}*")
+        if len(en["wiktionary"]) > 8:
+            out.append(f"- … {len(en['wiktionary']) - 8} more on Wiktionary")
+        out.append("")
+    if en["synonyms"]:
+        out += [f"Synonyms: {clip(en['synonyms'])}", ""]
+    if not (en["google"] or en["wiktionary"]):
+        out += ["No English definition found online.", ""]
+    return out
+
+
+def sense_english_label(x):
+    """A meaning's English: EKI's own when it has some, else Google's guess
+    from the definition, said to be that."""
+    if x.get("english"):
+        return clip(x["english"])
+    hint = (x.get("hint") or {}).get("word")
+    return f"{hint} (Google, from the definition)" if hint else None
+
+
+def estonian_section(et, sense=None):
+    if not et:
+        return []
+    out = [f"## Eesti: {et['word']}", ""]
+    sv = et["sonaveeb"]
+    if sv:
+        meanings = sv["meanings"]
+        chosen = f"meaning {sense + 1} of {len(meanings)}" if sense is not None else ""
+        meta = " · ".join(x for x in (sv["dataset"], sv["pos"], chosen) if x)
+        out += [f"*Sõnaveeb{' · ' + meta if meta else ''}*", ""]
+        for i, m in enumerate(meanings, 1):
+            if sense is not None and i - 1 != sense:
+                continue
+            out.append(f"{i}. {'; '.join(m['definitions']) or '(ilma seletuseta)'}")
+            if m["synonyms"]:
+                out.append(f"   - Sünonüümid: {clip(m['synonyms'])}")
+            if m["near"]:
+                out.append(f"   - Sarnase tähendusega: {clip(m['near'])}")
+            for label, words in m["related"].items():
+                out.append(f"   - {label}: {clip(words)}")
+            if sense_english_label(m):
+                out.append(f"   - English: {sense_english_label(m)}")
+            for ex in m["examples"][:3]:
+                out.append(f"   - *{ex}*")
+        # With one meaning chosen, the rest stay a line each: the choice was a
+        # guess about what was meant, and a wrong one is cheaper to notice.
+        if sense is not None and len(meanings) > 1:
+            out += ["", "Teised tähendused:"]
+            for i, m in enumerate(meanings, 1):
+                if i - 1 != sense:
+                    english = sense_english_label(m)
+                    out.append(f"{i}. {'; '.join(m['definitions'])}"
+                               + (f" -- {english}" if english else ""))
+        others = other_homonyms(sv)
+        if others:
+            out += ["", "Teised samakujulised sõnad (homonüümid):"]
+            for h in others:
+                hint = (h.get("hint") or {}).get("word")
+                out.append(f"- {et['word']} {h['nr']}: {h['gloss']}"
+                           + (f" -- {hint}" if hint else ""))
+        out.append("")
+    elif et["ekss"]:
+        out += ["*EKSS 2009, via the EKI archive*", ""]
+        for a in et["ekss"]["articles"][:3]:
+            out.append(f"- **{a['headword']}** {'; '.join(a['definitions'])}")
+            if a["antonyms"]:
+                out.append(f"  - Vastand: {', '.join(a['antonyms'])}")
+            for ex in a["examples"][:2]:
+                out.append(f"  - *{ex}*")
+        out.append("")
+    else:
+        out += ["Eestikeelset seletust veebist ei leitud.", ""]
+    return out
+
+
+def strip_tags(s):
+    return re.sub(r"<[^>]+>", "", s or "")
+
+
+# --------------------------------------------------------------- terminal --
+# The page rendered for a terminal, for word-peek's window. Not glow or mdcat:
+# neither is installed, and both paint with palettes of their own. These are
+# the sixteen ANSI colours, which the terminal maps through the Omarchy theme,
+# so the page changes with the theme like everything else on screen. The
+# Markdown it renders is the little this file writes, plus whatever Claude
+# writes in its section -- headings, lists, quotes, bold and italics -- so a
+# full Markdown parser would be mostly unused.
+
+BOLD, DIM, ITALIC, RESET = "\033[1m", "\033[2m", "\033[3m", "\033[0m"
+TITLE, HEADING, CLAUDE, BULLET = "\033[1;34m", "\033[1;36m", "\033[1;33m", "\033[36m"
+
+
+def inline_words(text, base=""):
+    """Split a line into (word, style) pairs, with **bold**, *italic* and
+    `code` turned into styles and their markers dropped."""
+    out = []
+    for m in re.finditer(r"\*\*(.+?)\*\*|\*(.+?)\*|`(.+?)`|([^\s*`]+|[*`])", text):
+        bold, italic, code, plain = m.groups()
+        chunk, style = ((bold, BOLD) if bold else (italic, ITALIC) if italic
+                        else (code, DIM) if code else (plain, ""))
+        out += [(w, base + style) for w in chunk.split()]
+    return out
+
+
+def wrap_styled(words, width, first, rest):
+    """Greedy fill by visible width, with the escape codes outside the count."""
+    lines, line, used, prefix = [], [], 0, first
+    for w, style in words:
+        room = width - len(strip_ansi(prefix))
+        if line and used + 1 + len(w) > room:
+            lines.append(prefix + " ".join(line))
+            line, used, prefix = [], 0, rest
+        line.append(f"{style}{w}{RESET}" if style else w)
+        used += len(w) + (1 if used else 0)
+    if line or not lines:
+        lines.append(prefix + " ".join(line))
+    return lines
+
+
+def render_terminal(markdown, width):
+    width = max(40, min(width, 100))   # past 100 columns lines get hard to follow
+    out = []
+    for raw in markdown.splitlines():
+        line = raw.rstrip()
+        if not line:
+            if out and out[-1] != "":
+                out.append("")
+            continue
+        if line.startswith("# "):
+            out += [TITLE + line[2:] + RESET, ""]
+        elif line.startswith("## "):
+            text = line[3:]
+            color = CLAUDE if text.startswith("Claude") else HEADING
+            if out and out[-1] != "":
+                out.append("")
+            out += [color + text + RESET, DIM + "─" * min(len(text) + 4, width) + RESET]
+        elif line.startswith("### "):
+            out.append(BOLD + line[4:] + RESET)
+        elif line.startswith(">"):
+            out += wrap_styled(inline_words(line.lstrip("> "), ITALIC), width,
+                               DIM + "│ " + RESET, DIM + "│ " + RESET)
+        elif m := re.match(r"^(\s*)([-*]|\d+\.)\s+(.*)$", line):
+            # The source's own indent is kept, so items under "1. " (three
+            # spaces) line up with its text and items under "- " with theirs.
+            indent, marker, text = m.groups()
+            if marker[0].isdigit():
+                lead = indent + f"{BULLET}{marker}{RESET} "
+                hang = indent + " " * (len(marker) + 1)
+            else:
+                lead = indent + f"{BULLET}{'◦' if indent else '•'}{RESET} "
+                hang = indent + "  "
+            out += wrap_styled(inline_words(text), width, lead, hang)
+        elif re.fullmatch(r"\*[^*].*[^*]\*", line):
+            # A whole line in italics is a source credit ("*Wiktionary*").
+            out.append(DIM + ITALIC + line[1:-1] + RESET)
+        else:
+            out += wrap_styled(inline_words(line), width, "", "")
+    return "\n".join(out).rstrip() + "\n"
+
+
+def strip_ansi(s):
+    return re.sub(r"\033\[[0-9;]*m", "", s)
+
+
+def write_meta(path, res):
+    """The English word the page is about, and where to hear it.
+
+    The English side's word when there is one -- for an Estonian lookup that
+    is its translation, so the key says "pumpkin" on the page for kõrvits.
+    Failing that, an English word no dictionary knew is still something the
+    speech synthesis can say. Written to a temporary name and renamed, so a
+    key pressed mid-write reads the old file or the new, never half of one.
+    """
+    en = res["en"]
+    if en:
+        meta = {"en": en["word"], "en_audio": en["audio"]}
+    elif res["lang"] == "en":
+        meta = {"en": res["word"], "en_audio": english_audio(res["word"])[-1:]}
+    else:
+        meta = {"en": None, "en_audio": []}
+    meta["picture"] = res.get("picture")
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------- main --
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="word", description="Check a word's spelling and explain it in English and Estonian.")
+    ap.add_argument("word", nargs="+", help="the word or short phrase to look up")
+    lang = ap.add_mutually_exclusive_group()
+    lang.add_argument("--en", dest="lang", action="store_const", const="en",
+                      help="the word is English (the default)")
+    lang.add_argument("--et", dest="lang", action="store_const", const="et",
+                      help="the word is Estonian")
+    ap.add_argument("--lang", choices=("en", "et"), help="the same as --en or --et")
+    ap.add_argument("--format", choices=("terminal", "markdown", "json"),
+                    help="terminal: rendered with colours (the default on a terminal); "
+                         "markdown: the page as Markdown (the default when piped); "
+                         "json: the collected data")
+    ap.add_argument("--json", dest="format", action="store_const", const="json",
+                    help="the same as --format json")
+    ap.add_argument("--width", type=int,
+                    help="columns to wrap the terminal rendering at (default: the terminal's)")
+    ap.add_argument("--meta", metavar="FILE",
+                    help="also write the English word and where to hear it to FILE, as "
+                         "JSON -- for word-peek's pronunciation key")
+    claude_mode = ap.add_mutually_exclusive_group()
+    claude_mode.add_argument("--no-claude", action="store_true",
+                             help="never ask Claude, even when the web falls short")
+    claude_mode.add_argument("--claude", action="store_true",
+                             help="ask Claude as well, even when the web had everything")
+    ap.add_argument("--choose", action="store_true",
+                    help="for an Estonian word with several meanings, ask on the "
+                         "terminal which one is meant (Enter: all of them)")
+    ap.add_argument("--sense", type=int, metavar="N",
+                    help="for an Estonian word, explain its meaning N only")
+    ap.add_argument("--homonym", type=int, metavar="N",
+                    help="for an Estonian word, its homonym N (tee 2 is tea)")
+    ap.add_argument("-q", "--quiet", action="store_true", help="no progress lines on stderr")
+    args = ap.parse_args()
+
+    lang = args.lang or "en"
+    query = clean_query(" ".join(args.word))
+    lk = Lookup(query, lang, Progress(args.quiet),
+                choose=args.choose, sense=args.sense, homonym=args.homonym)
+    res = lookup_english(lk) if lang == "en" else lookup_estonian(lk)
+    if not args.no_claude:
+        ask_claude(res, lk, args.claude)
+    lk.pool.shutdown(wait=False)
+
+    if args.meta:
+        write_meta(args.meta, res)
+
+    fmt = args.format or ("terminal" if sys.stdout.isatty() else "markdown")
+    if fmt == "json":
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif fmt == "terminal":
+        width = args.width or shutil.get_terminal_size().columns
+        sys.stdout.write(render_terminal(render(res), width))
+    else:
+        sys.stdout.write(render(res))
+
+
+if __name__ == "__main__":
+    main()

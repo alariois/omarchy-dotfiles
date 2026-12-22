@@ -1,0 +1,271 @@
+#!/usr/bin/bash
+#
+# cloud-key -- the cloud keys only root can read, and what hands out short
+# sessions made from them. Installed root-owned as /usr/local/bin/cloud-key
+# (SYSTEM in setup/targets.sh); run through sudo by aws-select, az-select,
+# aws-guard and az-guard, not by hand.
+#
+#   sudo -k cloud-key aws|azure <profile>      # a one-hour session, as JSON
+#   sudo -k cloud-key put aws|azure <profile>  # store a key, read as JSON on
+#                                              # stdin, once it works
+#   sudo cloud-key load                        # store many at once: what of the
+#                                              # list on stdin works
+#   sudo cloud-key list                        # what is stored, without the secrets
+#   sudo cloud-key drop aws|azure <profile>    # forget a key
+#
+# A stored key never leaves here. An AWS key can do nothing but assume one
+# role, and what comes out is that role's session; for Azure it is access
+# tokens. Both end by themselves. `sudo -k` is
+# what makes every switch ask for a fingerprint: with it sudo ignores an
+# approval given earlier, and leaves none behind for the next command. Storing
+# goes without: whoever stores a key has it already.
+#
+# That is as far as it goes. Whoever gets you to approve some other sudo
+# command is root, and root reads the store.
+
+set -euo pipefail
+
+# Nothing of the caller's decides where a key is sent or which aws runs. Nor
+# does the directory this was called from: az is `python -m azure.cli`, which
+# looks for azure in the current directory first, so an azure/ in a cloned
+# repository would run as root. cd ends that, and PYTHONSAFEPATH again.
+cd /
+PATH=/usr/bin
+for v in $(compgen -v AWS_) $(compgen -v AZURE_) $(compgen -v PYTHON); do unset "$v"; done
+export PATH HOME=/root AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_PAGER="" AZURE_CORE_COLLECT_TELEMETRY=no PYTHONSAFEPATH=1
+umask 077
+
+die() { echo "cloud-key: $*" >&2; exit 1; }
+
+(( EUID == 0 )) || die "needs root -- aws-select runs it through sudo"
+user=${SUDO_USER:-root}
+[[ $user =~ ^[a-z_][a-z0-9_-]*$ ]] || die "not a user name: $user"
+STORE=/var/lib/omarchy-dotfiles/cloud-keys-$user.json
+SESSION_SECONDS=3600
+
+# What an Azure session has tokens for besides Resource Manager: Key Vault,
+# Storage, SQL, PostgreSQL and MySQL, Log Analytics, Service Bus, and AKS. Not
+# Microsoft Graph, whose tokens last a day instead of an hour.
+AZ_RESOURCES=(
+  https://vault.azure.net
+  https://storage.azure.com
+  https://database.windows.net
+  https://ossrdbms-aad.database.windows.net
+  https://api.loganalytics.io
+  https://servicebus.azure.net
+  6dae42f8-4368-4678-94ff-3960e28e3630
+)
+
+# Files with a secret in them, for as long as az needs them: in memory.
+WORK=$(mktemp -d /dev/shm/cloud-key.XXXXXX)
+trap 'rm -rf -- "${WORK:?}"' EXIT
+
+store_json() { if [[ -f $STORE ]]; then cat -- "$STORE"; else echo '{}'; fi; }
+
+# The new store on stdin; moved into place whole.
+store_write() {
+  local tmp
+  mkdir -p -- "${STORE%/*}"
+  tmp=$(mktemp "$STORE.XXXXXX")
+  if jq 'if type == "object" then . else error("not a store") end' > "$tmp" && [[ -s $tmp ]]; then
+    mv -- "$tmp" "$STORE"
+  else
+    rm -f -- "$tmp"
+    die "could not write the store -- it is unchanged"
+  fi
+}
+
+declare -A LABEL=([aws]=AWS [azure]=Azure)
+check_cloud() { [[ ${1-} == aws || ${1-} == azure ]] || die "not a cloud: ${1-}"; }
+check_slug() { [[ ${1-} =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || die "not a profile name: ${1-}"; }
+
+# A session for an AWS entry, as JSON a credential_process may print, plus the
+# profile and the id of the key behind it. The secret goes to aws in its
+# environment, which only root can read, and never on a command line.
+aws_session() {
+  local entry=$1 slug=$2 id secret role region out
+  id=$(jq -r .access_key_id <<<"$entry")
+  secret=$(jq -r .secret_access_key <<<"$entry")
+  role=$(jq -r .role_arn <<<"$entry")
+  region=$(jq -r .region <<<"$entry")
+  out=$(AWS_ACCESS_KEY_ID=$id AWS_SECRET_ACCESS_KEY=$secret AWS_REGION=$region \
+    timeout 60 aws sts assume-role --role-arn "$role" --role-session-name "omarchy-$user" \
+      --duration-seconds "$SESSION_SECONDS" --output json) || return 1
+  jq -ce --arg p "$slug" --arg k "$id" '.Credentials |
+    {Version: 1, AccessKeyId, SecretAccessKey, SessionToken, Expiration, Profile: $p, Key: $k}' <<<"$out"
+}
+
+# The same for an Azure entry: the files of an az config directory, base64,
+# with the tokens in them and the secret not. az takes the secret from a file,
+# @path, so it is on no command line here either.
+azure_login() {
+  local entry=$1 work=$2 dir=$2/az app tenant sub
+  app=$(jq -r .client_id <<<"$entry")
+  tenant=$(jq -r .tenant_id <<<"$entry")
+  sub=$(jq -r .subscription_id <<<"$entry")
+  jq -j .client_secret <<<"$entry" > "$work/secret"
+  AZURE_CONFIG_DIR=$dir timeout 60 az login --service-principal --username "$app" \
+    --password "@$work/secret" --tenant "$tenant" --output none || return 1
+  AZURE_CONFIG_DIR=$dir az account set --subscription "$sub"
+}
+azure_session() {
+  local entry=$1 slug=$2 work dir app r i=0
+  work=$(mktemp -d "$WORK/XXXXXX") || return 1
+  dir=$work/az
+  app=$(jq -r .client_id <<<"$entry")
+  azure_login "$entry" "$work" || return 1
+  # Each from a copy, at the same time. One the tenant does not have is no
+  # reason to go without the rest.
+  for r in "${AZ_RESOURCES[@]}"; do
+    (( ++i ))
+    cp -r -- "$dir" "$work/r$i"
+    AZURE_CONFIG_DIR=$work/r$i timeout 60 az account get-access-token --scope "$r/.default" \
+      --output none >/dev/null 2>&1 &
+  done
+  wait
+  jq -s '{AccessToken: (map(.AccessToken // {}) | add), AppMetadata: (map(.AppMetadata // {}) | add)}' \
+    "$dir/msal_token_cache.json" "$work"/r*/msal_token_cache.json > "$work/tokens" || return 1
+  jq 'map(.client_secret = "kept-by-cloud-key")' "$dir/service_principal_entries.json" > "$work/entries" || return 1
+  jq -nce --arg p "$slug" --arg k "$app" --slurpfile t "$work/tokens" \
+    --rawfile tokens "$work/tokens" --rawfile entries "$work/entries" \
+    --rawfile profile "$dir/azureProfile.json" --rawfile clouds "$dir/clouds.config" '
+    {Profile: $p, Key: $k,
+     Expiration: ([$t[0].AccessToken[].expires_on | tonumber] | min | todate),
+     files: ({"msal_token_cache.json": $tokens, "service_principal_entries.json": $entries,
+              "azureProfile.json": $profile, "clouds.config": $clouds} | map_values(@base64))}'
+}
+
+cmd_session() {
+  local cloud=$1 slug=${2-} entry session
+  check_slug "$slug"
+  entry=$(store_json | jq -ce --arg c "$cloud" --arg s "$slug" '.[$c][$s] // empty') ||
+    die "no key stored for $slug -- cloud-load gets it from Bitwarden"
+  session=$("${cloud}_session" "$entry" "$slug") || die "${LABEL[$cloud]} would not start a session for $slug"
+  # Said by the root-owned half, so it is what was really released.
+  jq -r '"    released a one-hour session for \(.name), \(if .account_id then "account \(.account_id)" else "subscription \(.subscription_id)" end)\(if .prod then " -- PRODUCTION" else "" end)"' <<<"$entry" >&2
+  printf '%s\n' "$session"
+}
+
+# An entry on stdin as it is stored: these fields, all of them, and no others.
+entry_of() {
+  local shape='
+    {name, prod: (.prod == true), account_id, region, role_arn, access_key_id, secret_access_key} |
+    select(all(.name, .account_id, .region, .role_arn, .access_key_id, .secret_access_key;
+               type == "string" and length > 0)) |
+    select((.role_arn | split(":")[4]) == .account_id)'
+  if [[ $1 == azure ]]; then
+    shape='
+      {name, prod: (.prod == true), tenant_id, subscription_id, client_id, client_secret} |
+      select(all(.name, .tenant_id, .subscription_id, .client_id, .client_secret;
+                 type == "string" and length > 0))'
+  fi
+  jq -ce "$shape"
+}
+
+# Entries on stdin, as {cloud, slug, entry} lines, into the store: all in one
+# write, then read back, since callers go on to delete the keys these replace.
+store_add() {
+  local new
+  new=$(cat)
+  { store_json; printf '%s\n' "$new"; } |
+    jq -s 'if (.[0] | type) == "object" and (.[0] | has("entry") | not) and length > 1
+           then reduce .[1:][] as $n (.[0]; .[$n.cloud][$n.slug] = $n.entry)
+           else error("the store is damaged") end' |
+    store_write
+  { store_json; printf '%s\n' "$new"; } |
+    jq -se '.[0] as $s | all(.[1:][]; $s[.cloud][.slug] == .entry)' >/dev/null ||
+    die "the store does not hold what was written"
+}
+
+cmd_put() {
+  local cloud=${1-} slug=${2-} entry session="" i err tries=12 pause=5
+  check_cloud "$cloud"
+  check_slug "$slug"
+  # Azure can take minutes to accept a new secret.
+  [[ $cloud != azure ]] || tries=18 pause=10
+  entry=$(entry_of "$cloud") || die "that is not a complete ${LABEL[$cloud]} key entry"
+
+  # A key made a moment ago is turned away for a few seconds.
+  err=$(mktemp)
+  for (( i = 1; i <= tries; i++ )); do
+    session=$("${cloud}_session" "$entry" "$slug" 2>"$err") && break
+    session=""
+    (( i == 1 )) && echo "    waiting for ${LABEL[$cloud]} to accept the key -- this can take a minute or more" >&2
+    (( i < tries )) && sleep "$pause"
+  done
+  if [[ -z $session ]]; then
+    sed 's/^/    /' "$err" >&2
+    rm -f -- "$err"
+    die "the key for $slug does not work, so it was not stored"
+  fi
+  rm -f -- "$err"
+
+  jq -c --arg c "$cloud" --arg s "$slug" '{cloud: $c, slug: $s, entry: .}' <<<"$entry" | store_add
+  printf '%s\n' "$session"
+}
+
+# One entry of load's list: does it work? Its line for the store goes to
+# $2.ok, or what is wrong with it to $2.err.
+load_try() {
+  local one=$1 out=$2 cloud slug entry i
+  cloud=$(jq -r '.cloud // ""' <<<"$one")
+  slug=$(jq -r '.slug // ""' <<<"$one")
+  { check_cloud "$cloud"; check_slug "$slug"
+    entry=$(jq -c '.entry' <<<"$one" | entry_of "$cloud") || die "not a complete ${LABEL[$cloud]} key entry"
+  } 2>"$out.err"
+  mkdir "$out.d"
+  for (( i = 1; i <= 3; i++ )); do
+    if [[ $cloud == aws ]]; then aws_session "$entry" "$slug" >/dev/null 2>"$out.err"
+    else rm -rf -- "${out:?}.d/az"; azure_login "$entry" "$out.d" >/dev/null 2>"$out.err"; fi &&
+      { printf '%s\n%s\n' "$one" "$entry" | jq -sc '{cloud: .[0].cloud, slug: .[0].slug, entry: .[1]}' > "$out.ok"
+        return 0; }
+    (( i < 3 )) && sleep 5
+  done
+  return 1
+}
+
+# {cloud, slug, entry} in a JSON list. Each is tried, all at the same time, and
+# those that work are stored together. For each a line: cloud, slug, and ok or
+# what went wrong. No session comes out of this.
+cmd_load() {
+  local list one i=0 failed=0 why
+  list=$(jq -c 'if type == "array" then .[] else error("not a list") end') || die "that is not a list of keys"
+  while IFS= read -r one; do
+    [[ -n $one ]] || continue
+    while (( $(jobs -rp | wc -l) >= 6 )); do wait -n || true; done
+    (( ++i ))
+    printf '%s' "$one" | jq -r '[.cloud // "?", .slug // "?"] | @tsv' > "$WORK/l$i.who"
+    ( load_try "$one" "$WORK/l$i" ) &
+  done <<<"$list"
+  wait
+  if compgen -G "$WORK/l*.ok" >/dev/null; then cat "$WORK"/l*.ok | store_add; fi
+  for (( one = 1; one <= i; one++ )); do
+    if [[ -s $WORK/l$one.ok ]]; then why=ok
+    else
+      failed=1
+      why=$(tr -s '\n\t' '  ' < "$WORK/l$one.err" | cut -c1-300)
+    fi
+    printf '%s\t%s\n' "$(cat "$WORK/l$one.who")" "${why:-did not sign in}"
+  done
+  return "$failed"
+}
+
+cmd_drop() {
+  check_cloud "${1-}"
+  check_slug "${2-}"
+  store_json | jq --arg c "$1" --arg s "$2" 'del(.[$c][$s])' | store_write
+}
+
+cmd_list() {
+  store_json | jq -r 'to_entries[] | .key as $c | .value | to_entries[] |
+    [$c, .key, .value.name] + (.value | [.account_id // .subscription_id, .access_key_id // .client_id]) | @tsv'
+}
+
+case ${1-} in
+  aws|azure) cmd_session "$1" "${2-}" ;;
+  put)  cmd_put "${2-}" "${3-}" ;;
+  drop) cmd_drop "${2-}" "${3-}" ;;
+  load) cmd_load ;;
+  list) cmd_list ;;
+  *)    die "usage: cloud-key aws|azure PROFILE | put aws|azure PROFILE | drop aws|azure PROFILE | load | list" ;;
+esac

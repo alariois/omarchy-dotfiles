@@ -1,0 +1,53 @@
+# Personal Compose-key expansions.
+#
+# Included from ~/.XCompose by a managed block setup/install.sh appends there.
+# A hook, not a link: Omarchy's own installer writes that file
+# (install/user/xcompose.sh does `tee ~/.XCompose`), so it is Omarchy's and a
+# symlink over it conflicts on every fresh machine. This file used to claim
+# Omarchy shipped no .XCompose; a 4.0.2 VM proved otherwise.
+#
+# Our block is appended below Omarchy's content, and for Compose the later
+# definition wins -- so the <space> <n> and <space> <e> below override the ones
+# Omarchy generates from the installer's answers, which is the point.
+#
+# Apply changes with `omarchy-restart-xcompose`. Already-running applications
+# only pick them up when they restart.
+
+# Omarchy's fast emoji access. Its generated ~/.XCompose includes this too, so
+# on a current machine this line is redundant -- kept because it costs nothing
+# (verified: the doubled include compiles with no warning) and because a
+# machine whose ~/.XCompose predates that include still needs it.
+#
+# This is 4.x's path; 3.x shipped it under %H/.local/share/omarchy, which is
+# why the copy on `main` points somewhere that no longer exists.
+include "/usr/share/omarchy/default/xcompose"
+
+# Identification
+<Multi_key> <space> <n> : "Alari"
+<Multi_key> <space> <e> : "alari.ois.ao@gmail.com"
+<Multi_key> <space> <s> : "alari@superhands.ee"
+<Multi_key> <space> <r> : "git@github.com:superhandsrepo/"
+<Multi_key> <space> <0> : "192.168.0."
+<Multi_key> <space> <1> : "192.168.1."
+
+# Estonian letters, by where they sit on an Estonian keyboard relative to a US
+# one. <semicolon> is where ö lives, <apostrophe> where ä lives, and so on.
+<Multi_key> <semicolon>    : "ö"
+<Multi_key> <colon>        : "Ö"
+<Multi_key> <apostrophe>   : "ä"
+<Multi_key> <quotedbl>     : "Ä"
+<Multi_key> <bracketleft>  : "õ"
+<Multi_key> <braceleft>    : "Õ"
+<Multi_key> <bracketright> : "ü"
+<Multi_key> <braceright>   : "Ü"
+
+# Expansions that must not be published -- this repo is public. setup/install.sh
+# seeds ~/.XCompose.local from xcompose/XCompose.local.seed when it is missing,
+# then never touches it again, so the contents stay on this machine only.
+#
+# This file MUST exist. A missing include is fatal: libxkbcommon abandons the
+# whole Compose file, so every binding above would silently stop working, not
+# just this include. That is why install.sh seeds it and doctor.sh both checks
+# for it and compiles ~/.XCompose to prove it still parses. Verified with
+# `xkbcli compile-compose --test`.
+include "%H/.XCompose.local"

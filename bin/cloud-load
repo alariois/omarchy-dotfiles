@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+#
+# cloud-load -- every AWS and Azure account onto this machine, from Bitwarden,
+# with one fingerprint.
+#
+#   cloud-load           # env.yaml, then the key of every guarded account in it
+#   cloud-load --save    # this machine's env.yaml into Bitwarden instead
+#
+# On a new machine, after setup/install.sh and `bwu login`, this is all there
+# is to do. On one already set up it brings what changed elsewhere: accounts
+# added, keys renewed. It can be run as often as you like.
+#
+# env.yaml is the list. Bitwarden has a copy, which aws-guard and az-guard keep
+# up to date; after any other change to env.yaml, --save does. When the two
+# differ, this shows how and asks which one to go by. A machine with no
+# env.yaml gets it, encrypted to an age key made for that machine.
+#
+# Each guarded account's key has a Bitwarden item of its own. They are handed to
+# bin/cloud-key all at once, which tries each and stores the ones that work,
+# for root alone to read. One that fails is reported and does not stop the rest.
+#
+# The one fingerprint is bwu's, for unlocking Bitwarden; sudo remembers it for
+# the step after, and forgets it when this ends. A master password is asked for
+# as bwu asks for it: once.
+
+set -euo pipefail
+
+DOTFILES=$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/.." && pwd)
+# shellcheck source=../lib/env.sh
+source "$DOTFILES/lib/env.sh"
+# shellcheck source=../lib/cloud.sh
+source "$DOTFILES/lib/cloud.sh"
+# shellcheck source=../lib/bw.sh
+source "$DOTFILES/lib/bw.sh"
+# shellcheck source=../lib/guard.sh
+source "$DOTFILES/lib/guard.sh"
+
+usage() {
+  awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
+  exit "${1:-0}"
+}
+
+save=false bw_account=""
+while (( $# )); do
+  case $1 in
+    --save)        save=true; shift ;;
+    --bitwarden)   [[ -n ${2:-} ]] || die "--bitwarden needs a bwu account"; bw_account=$2; shift 2 ;;
+    --bitwarden=*) bw_account=${1#*=}; shift ;;
+    -h|--help)     usage 0 ;;
+    *)             die "unknown argument: $1  (try --help)" ;;
+  esac
+done
+
+for tool in jq yq sops age-keygen secret-tool bw sudo; do
+  command -v "$tool" >/dev/null || die "$tool is not installed -- setup/install.sh installs it"
+done
+[[ -x $CLOUD_KEY ]] && cmp -s "$CLOUD_KEY" "$DOTFILES/bin/cloud-key" ||
+  die "$CLOUD_KEY is missing or out of date -- setup/install.sh, run in a terminal, installs it"
+$CLOUD_TERMINAL || die "needs a terminal: it asks before it changes anything"
+
+mine=""
+if [[ -f $ENV_FILE ]]; then
+  env_is_encrypted || die "env.yaml is not encrypted -- 'env-secrets init' first"
+  mine=$(env_json 2>/dev/null) ||
+    die "env.yaml is here, but this machine cannot open it -- 'env-secrets import-key' with its age key, or move the file away and run this again"
+fi
+
+# Two env.yamls as JSON, what differs, with no secret shown: each is replaced
+# by a few characters of its hash, enough to see that it changed.
+readable() {
+  local json=$1 s
+  while IFS= read -r s; do
+    [[ -n $s ]] || continue
+    json=$(S=$s H="<secret $(printf '%s' "$s" | sha256sum | cut -c1-6)>" jq -c 'walk(if . == env.S then env.H else . end)' <<<"$json")
+  done < <(jq -r '.. | objects | .secret_access_key?, .client_secret? | select(type == "string")' <<<"$json")
+  yq -p json -o yaml '.' <<<"$json"
+}
+show_diff() {
+  echo
+  echo "  - only in this machine's env.yaml     + only in Bitwarden's"
+  diff -U2 <(readable "$1") <(readable "$2") | tail -n +3 | sed 's/^/    /' || true
+  echo
+}
+
+bw_unlock
+theirs=""
+if [[ -n $bundle ]]; then
+  theirs=$(bundle_json 2>/dev/null) && [[ $(jq -r 'type' <<<"$theirs") == object ]] ||
+    die "the Bitwarden item \"$ENV_ITEM\" in $bundle_account does not hold an env.yaml"
+fi
+known=$(cat "$CLOUD_SAVED" 2>/dev/null || true)
+mine_h="" theirs_h=""
+[[ -z $mine ]] || mine_h=$(env_hash <<<"$mine")
+[[ -z $theirs ]] || theirs_h=$(env_hash <<<"$theirs")
+
+# ── --save ───────────────────────────────────────────────────────────
+
+# To where the copy is, or where --bitwarden says when there is none yet.
+save_mine() {
+  [[ -n $bundle_account && -n $bw_account && $bw_account != "$bundle_account" ]] &&
+    die "env.yaml's copy is in $bundle_account -- delete it there to keep it in $bw_account"
+  if [[ -z $bundle_account && -z $bw_account ]]; then
+    local -a names
+    mapfile -t names < <(bw_unlocked)
+    bw_account=${names[0]}
+    (( ${#names[@]} == 1 )) ||
+      bw_account=$(ask_choice "Bitwarden account to keep env.yaml in (your own vault there)" "${names[0]}" "${names[@]}")
+  fi
+  bw_account=${bundle_account:-$bw_account}
+  [[ -n ${BW_KEY[$bw_account]-} ]] || die "the Bitwarden account '$bw_account' is not unlocked"
+  bundle_save "$bw_account"
+}
+
+if $save; then
+  [[ -n $mine ]] || die "there is no env.yaml here to save"
+  if [[ -n $theirs && $mine_h == "$theirs_h" ]]; then
+    bundle_known "$mine_h"
+    cloud_ok "Bitwarden has this env.yaml already"
+    exit 0
+  fi
+  if [[ -n $theirs && $theirs_h != "$known" ]]; then
+    cloud_bad "the copy in Bitwarden was changed on another machine since this one last had it"
+    show_diff "$mine" "$theirs"
+    [[ $(ask_yes_no "Replace Bitwarden's with this machine's?" false) == true ]] || { echo "Nothing was changed."; exit 1; }
+  fi
+  save_mine || exit 1
+  exit 0
+fi
+
+# ── env.yaml ─────────────────────────────────────────────────────────
+
+take_theirs() {
+  local errors
+  errors=$(jq -r "$CLOUD_JQ_DEFS $CLOUD_JQ_VALIDATE" <<<"$theirs")
+  [[ -z $errors ]] || { sed 's/^/    /' <<<"$errors"; die "Bitwarden's env.yaml is not usable -- nothing was changed"; }
+  if [[ -z $(env_key) ]]; then
+    env_key_store "$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY-')" || die "could not store an age key in the keyring"
+    cloud_ok "made this machine an age key, kept in the keyring"
+  fi
+  if [[ -f $ENV_FILE ]]; then
+    ( umask 077; mkdir -p "$CLOUD_STATE"; cp -- "$ENV_FILE" "$CLOUD_STATE/env.yaml.before-load" )
+    cloud_info "the old env.yaml is kept as $CLOUD_STATE/env.yaml.before-load"
+  fi
+  bundle_text | env_replace || exit 1
+  bundle_known "$theirs_h"
+  mine=$theirs
+  cloud_ok "env.yaml is Bitwarden's now"
+}
+
+if [[ -z $theirs ]]; then
+  [[ -n $mine ]] || die "no env.yaml here and none in Bitwarden -- on a machine that has it: cloud-load --save"
+  cloud_info "env.yaml is not in Bitwarden yet"
+  [[ $(ask_yes_no "Save this machine's there, for your other machines?" true) != true ]] || save_mine || exit 1
+elif [[ -z $mine ]]; then
+  take_theirs
+elif [[ $mine_h == "$theirs_h" ]]; then
+  bundle_known "$mine_h"
+  cloud_ok "env.yaml is the same as Bitwarden's"
+else
+  # Which of the two changed since they were last the same decides what is
+  # offered first; it is asked either way.
+  if [[ $theirs_h == "$known" ]]; then
+    cloud_info "this machine's env.yaml was changed and not saved in Bitwarden"
+    show_diff "$mine" "$theirs"
+    [[ $(ask_yes_no "Save this machine's in Bitwarden?" true) != true ]] || save_mine || exit 1
+  else
+    if [[ $mine_h == "$known" ]]; then cloud_info "env.yaml was changed on another machine"
+    else cloud_info "env.yaml was changed both here and on another machine"; fi
+    show_diff "$mine" "$theirs"
+    if [[ $(ask_yes_no "Replace this machine's with Bitwarden's?" "$([[ $mine_h == "$known" ]] && echo true || echo false)") == true ]]; then
+      take_theirs
+    else
+      cloud_info "kept this machine's -- Bitwarden's is unchanged too"
+    fi
+  fi
+fi
+cloud_sync --force || exit 1
+
+# ── the keys ─────────────────────────────────────────────────────────
+
+items=$(bw_ours) || die "could not read the Bitwarden items"
+# One line per account: with its key, or why there is none. A name twice -- in
+# two accounts, say -- is the one changed last. Items and entries go in on
+# stdin: they hold secrets, and a command line is there for ps to show.
+plan=$(printf '%s\n%s\n' "$mine" "$items" | jq -sc "$CLOUD_JQ_DEFS"'
+  .[0] as $env | .[1] as $items |
+  def item($n): [$items[] | select(.name == $n)] | sort_by(.revisionDate // "") | last;
+  [ (($env.aws // [])[] | (.name | slug) as $s |
+      if .guarded then item("AWS \($s) key (omarchy-dotfiles)") as $i |
+        {cloud: "aws", slug: $s, name, found: ($i != null),
+         entry: (. + {access_key_id: $i.login.username, secret_access_key: $i.login.password})}
+      else {cloud: "aws", slug: $s, name, plain: true} end),
+    (($env.azure // [])[] | (.name | slug) as $s |
+      if .guarded then item("Azure \($s) secret (omarchy-dotfiles)") as $i |
+        {cloud: "azure", slug: $s, name, found: ($i != null),
+         entry: (. + {client_secret: $i.login.password})}
+      else {cloud: "azure", slug: $s, name, plain: true} end) ]')
+unset items
+
+echo
+rc=0
+if [[ $(jq 'any(.[]; .found)' <<<"$plan") == true ]]; then
+  echo "Testing the keys, and storing them for root:"
+  results=$(jq -c 'map(select(.found) | {cloud, slug, entry})' <<<"$plan" |
+    sudo -- "$CLOUD_KEY" load) || rc=1
+  [[ -n $results ]] || die "root's half stored nothing -- env.yaml is in place; run this again for the keys"
+fi
+while IFS=$'\t' read -r cloud slug kind name; do
+  label=AWS; [[ $cloud == aws ]] || label=Azure
+  case $kind in
+    plain)   cloud_ok "$label  $name"; cloud_info "not guarded: its key is in env.yaml" ;;
+    missing) cloud_bad "$label  $name -- no key for it in Bitwarden"; rc=1 ;;
+    found)
+      why=$(awk -F'\t' -v c="$cloud" -v s="$slug" '$1 == c && $2 == s { print $3 }' <<<"${results-}")
+      if [[ $why == ok ]]; then cloud_ok "$label  $name"
+      else cloud_bad "$label  $name -- its key does not work, so it was not stored"; cloud_info "${why:-no answer}"; rc=1; fi ;;
+  esac
+done < <(jq -r '.[] | [.cloud, .slug, (if .plain then "plain" elif .found then "found" else "missing" end), .name] | @tsv' <<<"$plan")
+unset plan
+echo
+if (( rc == 0 )); then cloud_ok "done -- aws-select and az-select switch a terminal to any of them"
+else cloud_bad "not everything is in place; see above. Running this again is safe"; fi
+exit "$rc"

@@ -1,0 +1,391 @@
+#!/usr/bin/env bash
+#
+# aws-guard -- move an AWS account's key out of env.yaml, which anything
+# running as you can decrypt, into a store only root can read. From then on
+# aws-select asks for a fingerprint on every switch to it, and the terminal
+# gets a session that ends after an hour instead of the key.
+#
+#   aws-guard acme-prod                   # move it; asks before it starts
+#   aws-guard --renew acme-prod           # a guarded one: a new key
+#   aws-guard --load acme-prod            # only this one, from Bitwarden; all: cloud-load
+#   aws-guard --bitwarden superhands ...  # which bwu account holds the key
+#
+# The key that was in env.yaml is not moved but replaced, since copies of it
+# may be anywhere. In AWS, signed in with that old key:
+#
+#   - a role, omarchy-dotfiles-admin, with the policies the IAM user has now,
+#     which only that user can assume
+#   - a new access key for the user, saved in Bitwarden and in root's store
+#   - then, signed in as the role: the user's own policies taken away, so its
+#     key can do nothing but assume the role, and the old key deleted
+#
+# Whatever fails before env.yaml is changed is undone. After that the account
+# works the new way, and running this again finishes what was left.
+
+set -euo pipefail
+
+DOTFILES=$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/.." && pwd)
+# shellcheck source=../lib/env.sh
+source "$DOTFILES/lib/env.sh"
+# shellcheck source=../lib/cloud.sh
+source "$DOTFILES/lib/cloud.sh"
+# shellcheck source=../lib/bw.sh
+source "$DOTFILES/lib/bw.sh"
+# shellcheck source=../lib/guard.sh
+source "$DOTFILES/lib/guard.sh"
+
+usage() {
+  awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
+  exit "${1:-0}"
+}
+
+ROLE=$AWS_GUARD_ROLE
+INLINE=assume-omarchy-dotfiles-admin
+export AWS_PAGER=""
+
+query="" load=false renew=false bw_account=""
+while (( $# )); do
+  case $1 in
+    --load)        load=true; shift ;;
+    --renew)       renew=true; shift ;;
+    --bitwarden)   [[ -n ${2:-} ]] || die "--bitwarden needs a bwu account"; bw_account=$2; shift 2 ;;
+    --bitwarden=*) bw_account=${1#*=}; shift ;;
+    -h|--help)     usage 0 ;;
+    -*)            die "unknown argument: $1  (try --help)" ;;
+    *)             [[ -z $query ]] || die "one account at a time"; query=$1; shift ;;
+  esac
+done
+[[ -n $query ]] || usage 2
+
+for tool in aws jq yq sops bw sudo; do
+  command -v "$tool" >/dev/null || die "$tool is not installed -- setup/install.sh installs it"
+done
+[[ -x $CLOUD_KEY ]] || die "$CLOUD_KEY is not there -- setup/install.sh, run in a terminal, installs it"
+$CLOUD_TERMINAL || die "needs a terminal: it asks before it changes anything"
+env_is_encrypted || die "env.yaml is not encrypted -- 'env-secrets init' first"
+json=$(env_json) || die "could not open env.yaml (env-secrets check)"
+
+entry=$(jq -c --arg q "$query" "$CLOUD_JQ_DEFS"'
+  ($q | ascii_downcase) as $q |
+  [(.aws // [])[] | select((.name | slug) == $q or (.name | ascii_downcase) == $q)][0] // empty' <<<"$json")
+[[ -n $entry ]] || { cloud_bad "no AWS account called '$query' in env.yaml"; cloud_list aws; exit 1; }
+name=$(jq -r .name <<<"$entry")
+slug=$(jq -r "$CLOUD_JQ_DEFS"' .name | slug' <<<"$entry")
+region=$(jq -r .region <<<"$entry")
+guarded=$(jq -r '.guarded == true' <<<"$entry")
+item_name="AWS $slug key (omarchy-dotfiles)"
+
+# ── the user's policies and old keys, taken away as the role ─────────
+
+# The session in the environment of one command, and nothing else of ours.
+as_role() {
+  ( unset AWS_PROFILE AWS_DEFAULT_PROFILE
+    AWS_ACCESS_KEY_ID=$(jq -r .AccessKeyId <<<"$session")
+    AWS_SECRET_ACCESS_KEY=$(jq -r .SecretAccessKey <<<"$session")
+    AWS_SESSION_TOKEN=$(jq -r .SessionToken <<<"$session")
+    export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+    AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_REGION=$region "$@" )
+}
+
+# Can be run again: it takes away whatever is still there.
+finish() {
+  local arn user keep out rc=0 id p
+  arn=$(as_role aws sts get-caller-identity --query Arn --output text) || return 1
+  [[ $arn == *":assumed-role/$ROLE/"* ]] || { cloud_bad "the session is $arn, not $ROLE"; return 1; }
+  cloud_ok "signed in as the role $ROLE"
+  keep=$(jq -r .Key <<<"$session")
+  user=$(as_role aws iam get-access-key-last-used --access-key-id "$keep" --query UserName --output text) || return 1
+
+  # Listed before anything goes, so a role that may not do this changes nothing.
+  local -a policies=() keys=()
+  out=$(as_role aws iam list-attached-user-policies --user-name "$user" --output json) || return 1
+  mapfile -t policies < <(jq -r '.AttachedPolicies[].PolicyArn' <<<"$out")
+  out=$(as_role aws iam list-access-keys --user-name "$user" --output json) || return 1
+  mapfile -t keys < <(jq -r --arg k "$keep" '.AccessKeyMetadata[].AccessKeyId | select(. != $k)' <<<"$out")
+
+  for p in "${policies[@]}"; do
+    if as_role aws iam detach-user-policy --user-name "$user" --policy-arn "$p"; then
+      cloud_ok "took ${p##*/} away from the user $user"
+    else rc=1; fi
+  done
+  for id in "${keys[@]}"; do
+    if [[ $id != "${old_key-}" ]] &&
+       [[ $(ask_yes_no "$user also has the key $id. Delete it?" false) != true ]]; then
+      cloud_info "kept the key $id"
+      continue
+    fi
+    if as_role aws iam delete-access-key --user-name "$user" --access-key-id "$id"; then
+      cloud_ok "deleted the old key $id"
+    else rc=1; fi
+  done
+  return "$rc"
+}
+
+done_note() {
+  echo
+  cloud_ok "$name is guarded: every aws-select to it asks for a fingerprint"
+  cloud_info "terminals already on it need it again: aws-select --profile $slug"
+  [[ -z ${also-} ]] || cloud_bad "still without a fingerprint, through env.yaml: $also"
+  # What aws-add worked with: your own login, which no guard covers.
+  local own
+  own=$(unset AWS_PROFILE AWS_DEFAULT_PROFILE; timeout 15 aws sts get-caller-identity --query Account --output text 2>/dev/null) || own=""
+  [[ -z $own || $own != "$(jq -r '.account_id // "" | tostring' <<<"$entry")" && $own != "${account-}" ]] ||
+    cloud_bad "your own aws login reaches this account too, with no fingerprint -- end it: aws logout"
+}
+
+# ── a key from Bitwarden, for a machine that lacks it ────────────────
+
+if $load; then
+  [[ $guarded == true ]] || die "$name is not guarded -- aws-guard $slug moves it"
+  bw_open
+  item=$(bw_item) || exit 1
+  echo "Storing the key of $name for root:"
+  printf '%s\n%s\n' "$entry" "$item" |
+    jq -sc '.[0] + {access_key_id: .[1].login.username, secret_access_key: .[1].login.password}' |
+    sudo -- "$CLOUD_KEY" put aws "$slug" >/dev/null || exit 1
+  cloud_ok "stored -- aws-select --profile $slug"
+  exit 0
+fi
+
+# ── a new key for a guarded account ──────────────────────────────────
+
+# As the role, which may; the user's own key may only assume it.
+if $renew; then
+  [[ $guarded == true ]] || die "$name is not guarded yet -- aws-guard $slug moves it, with a new key"
+  bw_open
+  old_items=$(bw_items) || die "could not read $bw_account's items -- nothing was changed"
+  echo "Signing in to $name -- fingerprint:"
+  session=$(sudo -k -- "$CLOUD_KEY" aws "$slug") || exit 1
+  old_key=$(jq -r .Key <<<"$session")
+  user=$(as_role aws iam get-access-key-last-used --access-key-id "$old_key" --query UserName --output text) || exit 1
+  keys=$(as_role aws iam list-access-keys --user-name "$user" --output json) || exit 1
+  (( $(jq '.AccessKeyMetadata | length' <<<"$keys") == 1 )) ||
+    die "$user has two keys, all AWS allows -- aws-guard $slug, without --renew, clears away the old one"
+  echo
+  echo "AWS  $name$(cloud_prod_tag "$(jq -r '.prod == true' <<<"$entry")")"
+  echo "  - make $user a new key; save it in Bitwarden and in root's store"
+  echo "  - delete the old key, $old_key: other machines need cloud-load after this"
+  [[ $(ask_yes_no "Go ahead?" true) == true ]] || { echo "Nothing was changed."; exit 0; }
+
+  new_key="" item="" stored=false
+  renew_undo() {
+    guard_forget_sudo
+    $stored && return 0
+    [[ -n $new_key ]] || return 0
+    cloud_bad "stopped before the new key was stored -- removing it; the old one still works"
+    as_role aws iam delete-access-key --user-name "$user" --access-key-id "$new_key" >/dev/null 2>&1 || cloud_bad "could not delete the key $new_key"
+    [[ -z $item ]] || bw_as "$bw_account" delete item "$item" --permanent >/dev/null 2>&1 || cloud_bad "could not delete the Bitwarden item $item"
+  }
+  trap renew_undo EXIT
+  made=$(as_role aws iam create-access-key --user-name "$user" --output json) || die "could not make a new key"
+  new_key=$(jq -r .AccessKey.AccessKeyId <<<"$made")
+  cloud_ok "made a new key, $new_key"
+  item=$(jq -c '.AccessKey | {username: .AccessKeyId, password: .SecretAccessKey}' <<<"$made" |
+    bw_save "Can only assume $(jq -r .role_arn <<<"$entry"). cloud-load puts it on another machine.")
+  [[ -n $item ]] || die "Bitwarden did not take the key"
+  cloud_ok "saved it in Bitwarden, $bw_account: \"$item_name\""
+  echo "Storing the key of $name for root:"
+  # Into a name of its own: undoing needs the session there is.
+  fresh=$(printf '%s\n%s\n' "$entry" "$made" |
+    jq -sc '.[0] + {access_key_id: .[1].AccessKey.AccessKeyId, secret_access_key: .[1].AccessKey.SecretAccessKey}' |
+    sudo -- "$CLOUD_KEY" put aws "$slug") || exit 1
+  stored=true
+  session=$fresh
+  unset made
+  cloud_ok "stored, and AWS starts sessions with it"
+  while IFS= read -r id; do
+    [[ -z $id ]] || bw_as "$bw_account" delete item "$id" >/dev/null 2>&1 || cloud_bad "could not delete the old Bitwarden item $id"
+  done < <(jq -r '.[].id' <<<"$old_items")
+  finish || die "the new key works, but the old one is still there -- run aws-guard $slug"
+  echo
+  cloud_info "on your other machines: cloud-load"
+  exit 0
+fi
+
+# ── already guarded: finish an earlier run ───────────────────────────
+
+if [[ $guarded == true ]]; then
+  echo "$name is guarded already. Checking that nothing was left behind -- fingerprint:"
+  session=$(sudo -k -- "$CLOUD_KEY" aws "$slug") || exit 1
+  finish || die "not everything could be taken away -- see above"
+  done_note
+  # An earlier run may have ended before Bitwarden heard that it is guarded.
+  bw_open
+  bundle_autosave
+  exit 0
+fi
+
+# ── what is there ────────────────────────────────────────────────────
+
+[[ $(jq -r '.role_arn // empty' <<<"$entry") == "" ]] ||
+  die "$name assumes a role with another entry's keys -- guard that one"
+users=$(jq -r --arg n "$name" '[(.aws // [])[] | select(.source == $n) | .name] | join(", ")' <<<"$json")
+[[ -z $users ]] || die "$users signs in with the keys of $name, which would no longer be in env.yaml"
+users=$(jq -r --arg n "$name" --arg k "$(jq -r '.access_key_id // ""' <<<"$entry")" \
+  '[(.aws // [])[] | select(.name != $n and .access_key_id == $k) | .name] | join(", ")' <<<"$json")
+[[ -z $users ]] || die "$users has the same key as $name, which this deletes -- take that entry out first: env-secrets edit"
+# Whatever env.yaml has wrong is to stop this now, not halfway.
+cloud_sync --force || exit 1
+
+# As the entry: its key, and nothing else of this machine's.
+as_entry_once() {
+  ( unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_SESSION_TOKEN
+    AWS_ACCESS_KEY_ID=$(jq -r .access_key_id <<<"$entry")
+    AWS_SECRET_ACCESS_KEY=$(jq -r .secret_access_key <<<"$entry")
+    export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+    AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_REGION=$region "$@" )
+}
+# A key aws-add made a moment ago can sign in and still be unknown to IAM, so
+# that one refusal is waited out, for up to a minute. A request refused that
+# way did nothing, so it is safe to send again.
+as_entry() {
+  local out i
+  for (( i = 1; i <= 12; i++ )); do
+    if out=$(as_entry_once "$@" 2>&1); then printf '%s\n' "$out"; return 0; fi
+    grep -q InvalidClientTokenId <<<"$out" || break
+    (( i == 1 )) && cloud_info "waiting for AWS to accept the key -- this can take a minute" >/dev/tty
+    (( i < 12 )) && sleep 5
+  done
+  printf '%s\n' "$out" >&2
+  return 1
+}
+ask_aws() {
+  local what=$1 out; shift
+  if out=$(as_entry "$@" 2>&1); then printf '%s\n' "$out"; return 0; fi
+  cloud_bad "could not $what" >&2
+  guard_explain "$out" >&2
+  return 1
+}
+
+arn=$(ask_aws "sign in with the key of $name" aws sts get-caller-identity --query Arn --output text) || exit 1
+account=$(cut -d: -f5 <<<"$arn")
+partition=$(cut -d: -f2 <<<"$arn")
+want=$(jq -r '.account_id // "" | tostring' <<<"$entry")
+[[ -z $want || $want == "$account" ]] || die "the key signs in to $account, not $want as env.yaml says"
+[[ $arn == *:user/* ]] || die "the key is not an IAM user's but $arn -- aws-add --profile $slug makes one"
+user=${arn##*/}
+old_key=$(jq -r .access_key_id <<<"$entry")
+# Other ways into the account that env.yaml has. They are yours to keep, but
+# not to be forgotten: an entry with no account id is asked for it.
+also=$(jq -r --arg n "$name" --arg a "$account" '[(.aws // [])[] | select(.name != $n) |
+  select((.account_id // "" | tostring) == $a or ((.role_arn // "") | split(":")[4]) == $a) | .name] | join(", ")' <<<"$json")
+while IFS=$'\t' read -r other id secret; do
+  [[ -n $other ]] || continue
+  got=$(unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_SESSION_TOKEN
+    AWS_ACCESS_KEY_ID=$id AWS_SECRET_ACCESS_KEY=$secret AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null \
+      AWS_REGION=$region timeout 15 aws sts get-caller-identity --query Account --output text 2>/dev/null) || got=""
+  [[ $got != "$account" ]] || also+="${also:+, }$other"
+done < <(jq -r --arg n "$name" '(.aws // [])[] | select(.name != $n and (.account_id // "") == "" and
+  .access_key_id and .secret_access_key) | [.name, .access_key_id, .secret_access_key] | @tsv' <<<"$json")
+unset secret
+role_arn="arn:$partition:iam::$account:role/$ROLE"
+
+policies=$(ask_aws "read the policies of $user" aws iam list-attached-user-policies --user-name "$user" --output json) || exit 1
+inline=$(ask_aws "read the policies of $user" aws iam list-user-policies --user-name "$user" --output json) || exit 1
+groups=$(ask_aws "read the groups of $user" aws iam list-groups-for-user --user-name "$user" --output json) || exit 1
+keys=$(ask_aws "list the keys of $user" aws iam list-access-keys --user-name "$user" --output json) || exit 1
+mapfile -t policy_arns < <(jq -r '.AttachedPolicies[].PolicyArn' <<<"$policies")
+
+(( ${#policy_arns[@]} )) || die "$user has no managed policy to give the role"
+[[ $(jq '.PolicyNames | length' <<<"$inline") == 0 && $(jq '.Groups | length' <<<"$groups") == 0 ]] ||
+  die "$user also has inline policies or groups, which this does not move -- nothing was changed"
+(( $(jq '.AccessKeyMetadata | length' <<<"$keys") == 1 )) ||
+  die "$user has another access key, which something else may be using, and would lose its rights -- delete it first, or see to what uses it"
+if out=$(as_entry aws iam get-role --role-name "$ROLE" 2>&1); then
+  die "the account already has a role $ROLE, which this did not make -- nothing was changed"
+elif ! grep -q NoSuchEntity <<<"$out"; then
+  cloud_bad "could not look for the role $ROLE"; guard_explain "$out"; exit 1
+fi
+
+echo
+echo "AWS  $name$(cloud_prod_tag "$(jq -r '.prod == true' <<<"$entry")")  account $account, signed in as $user"
+echo
+echo "  - create the role $ROLE with $(jq -r '[.AttachedPolicies[].PolicyName] | join(", ")' <<<"$policies"), which only $user can assume"
+echo "  - make $user a new key; save it in Bitwarden and in root's store"
+echo "  - take the key out of env.yaml"
+echo "  - take $user's own policies away, and delete the old key, $old_key"
+[[ -z $also ]] || cloud_bad "$also reaches the same account and stays as it is, without a fingerprint"
+echo
+[[ $(ask_yes_no "Go ahead?" true) == true ]] || { echo "Nothing was changed."; exit 0; }
+
+bw_open
+items=$(bw_items) || die "could not read $bw_account's items -- nothing was changed"
+[[ $(jq length <<<"$items") == 0 ]] ||
+  die "$bw_account already has an item \"$item_name\" -- see what it is for, and delete it first"
+
+# ── create, undone if the run ends before env.yaml has changed ───────
+
+undo=() written=false finished=false
+rollback() {
+  local i kind id
+  guard_forget_sudo
+  if $written; then
+    $finished || cloud_bad "$name works the new way, but its old key $old_key may still work too -- run aws-guard $slug again"
+    return 0
+  fi
+  (( ${#undo[@]} )) || return 0
+  echo
+  cloud_bad "stopped before env.yaml was changed -- removing what this run created"
+  for (( i = ${#undo[@]} - 1; i >= 0; i-- )); do
+    read -r kind id <<<"${undo[i]}"
+    case $kind in
+      role)   as_entry aws iam delete-role --role-name "$ROLE" ;;
+      policy) as_entry aws iam detach-role-policy --role-name "$ROLE" --policy-arn "$id" ;;
+      inline) as_entry aws iam delete-user-policy --user-name "$user" --policy-name "$INLINE" ;;
+      key)    as_entry aws iam delete-access-key --user-name "$user" --access-key-id "$id" ;;
+      item)   bw_as "$bw_account" delete item "$id" --permanent ;;
+    esac >/dev/null 2>&1 && cloud_info "removed: $kind $id" || cloud_bad "could not remove: $kind $id"
+  done
+}
+trap rollback EXIT
+
+# Only for the key itself, which is what the condition says: a session somebody
+# made with the old key outlives that key by up to a day and a half, and could
+# assume the role until then.
+trust=$(jq -nc --arg u "$arn" '{Version: "2012-10-17", Statement: [{Effect: "Allow", Principal: {AWS: $u}, Action: "sts:AssumeRole",
+  Condition: {Null: {"aws:TokenIssueTime": "true"}}}]}')
+ask_aws "create the role" aws iam create-role --role-name "$ROLE" --assume-role-policy-document "$trust" \
+  --description "What aws-select signs in as, through the user $user" >/dev/null || exit 1
+undo+=("role $ROLE")
+for p in "${policy_arns[@]}"; do
+  ask_aws "give the role ${p##*/}" aws iam attach-role-policy --role-name "$ROLE" --policy-arn "$p" >/dev/null || exit 1
+  undo+=("policy $p")
+done
+may=$(jq -nc --arg r "$role_arn" '{Version: "2012-10-17", Statement: [{Effect: "Allow", Action: "sts:AssumeRole", Resource: $r}]}')
+ask_aws "let $user assume the role" aws iam put-user-policy --user-name "$user" --policy-name "$INLINE" --policy-document "$may" >/dev/null || exit 1
+undo+=("inline $INLINE")
+cloud_ok "created the role $ROLE"
+
+made=$(ask_aws "make a new key" aws iam create-access-key --user-name "$user" --output json) || exit 1
+new_key=$(jq -r .AccessKey.AccessKeyId <<<"$made")
+undo+=("key $new_key")
+cloud_ok "made a new key, $new_key"
+
+item=$(jq -c '.AccessKey | {username: .AccessKeyId, password: .SecretAccessKey}' <<<"$made" |
+  bw_save "Can only assume $role_arn. cloud-load puts it on another machine.")
+[[ -n $item ]] || die "Bitwarden did not take the key"
+undo+=("item $item")
+cloud_ok "saved it in Bitwarden, $bw_account: \"$item_name\""
+
+echo
+echo "Storing the key of $name for root:"
+session=$(printf '%s\n%s\n' "$entry" "$made" |
+  jq -sc --arg a "$account" --arg r "$role_arn" '.[0] + {account_id: $a, role_arn: $r,
+    access_key_id: .[1].AccessKey.AccessKeyId, secret_access_key: .[1].AccessKey.SecretAccessKey}' |
+  sudo -- "$CLOUD_KEY" put aws "$slug") || exit 1
+unset made
+cloud_ok "stored, and AWS starts sessions with it"
+
+E_NAME=$name ACCOUNT=$account E_ROLE=$role_arn env_update '(.aws[] | select(.name == strenv(E_NAME))) |=
+  (del(.access_key_id) | del(.secret_access_key) | .account_id = strenv(ACCOUNT) | .account_id style="double" |
+   .role_arn = strenv(E_ROLE) | .guarded = true)' || exit 1
+written=true
+cloud_ok "took the key out of env.yaml"
+# Neither of these may stop it here: the old key is still good.
+cloud_sync || cloud_bad "could not update the aws profiles -- see above"
+bundle_autosave
+
+finish || exit 1
+finished=true
+done_note
+cloud_info "on your other machines: cloud-load"
